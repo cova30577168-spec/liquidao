@@ -1,19 +1,10 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+import React from 'react';
+import ReactDOM from 'react-dom/client';
+import App from './App';
+import './index.css';
 
-:root {
-  --bg-main: #F7F9F7;
-  --bg-card: #E4EFE7;
-  --accent-primary: #529471;
-  --accent-alert: #E07A5F;
-  --text-main: #24332B;
-}
-
-body {
-  background-color: var(--bg-main);
-  color: var(--text-main);
-  margin: 0;
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  -webkit-tap-highlight-color: transparent;
-}
+ReactDOM.createRoot(document.getElementById('root')!).render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>
+);
