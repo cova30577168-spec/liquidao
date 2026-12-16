@@ -5,7 +5,11 @@ import {
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
   signOut,
-  onAuthStateChanged
+  onAuthStateChanged,
+  updatePassword,
+  reauthenticateWithCredential,
+  EmailAuthProvider,
+  sendPasswordResetEmail
 } from 'firebase/auth';
 import {
   getFirestore,
@@ -26,7 +30,6 @@ import {
   Plus,
   Search,
   CheckCircle2,
-  Building2,
   Heart,
   Smartphone,
   ShieldCheck,
@@ -46,7 +49,9 @@ import {
   UserPlus,
   LogIn,
   Landmark,
-  SlidersHorizontal
+  Users,
+  KeyRound,
+  Lock
 } from 'lucide-react';
 import {
   PieChart,
@@ -269,14 +274,6 @@ const VENEZUELAN_BANKS = [
 
 const VENEZUELAN_BANK_OPTIONS = VENEZUELAN_BANKS.map((b) => `${b.code} - ${b.name}`);
 
-const PAYMENT_METHODS = [
-  'Pago Móvil',
-  'Transferencia Bancaria',
-  'Punto de Venta / Débito',
-  'Biopago BDV',
-  'Domiciliación / Otro'
-];
-
 const DEFAULT_RATES = {
   bcvUsd: 52.45,
   bcvEur: 56.80,
@@ -309,10 +306,34 @@ export default function App() {
   // --- Estado de Autenticación y Perfil ---
   const [authUser, setAuthUser] = useState<any>(null);
   const [authLoading, setAuthLoading] = useState(true);
-  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
-  const [authForm, setAuthForm] = useState({ name: '', username: '', password: '' });
+  const [authMode, setAuthMode] = useState<'login' | 'register' | 'forgot'>('login');
+  const [authForm, setAuthForm] = useState({
+    name: '',
+    username: '',
+    recoveryEmail: '',
+    password: ''
+  });
   const [authError, setAuthError] = useState('');
+  const [authSuccessMsg, setAuthSuccessMsg] = useState('');
   const [authSubmitting, setAuthSubmitting] = useState(false);
+
+  // Estado para recuperación (por correo real o código de pareja)
+  const [recoveryMethod, setRecoveryMethod] = useState<'email' | 'code'>('email');
+  const [recoveryForm, setRecoveryForm] = useState({
+    emailOrUser: '',
+    partnerCode: ''
+  });
+  const [recoveredUsernameHint, setRecoveredUsernameHint] = useState('');
+
+  // Modal cambiar contraseña dentro de la sesión
+  const [showPasswordModal, setShowPasswordModal] = useState(false);
+  const [passwordChangeForm, setPasswordChangeForm] = useState({
+    currentPassword: '',
+    newPassword: '',
+    confirmPassword: '',
+    recoveryEmail: ''
+  });
+  const [passwordChangeSubmitting, setPasswordChangeSubmitting] = useState(false);
 
   const [userProfile, setUserProfile] = useState<any>(null);
   const [rates, setRates] = useState(DEFAULT_RATES);
@@ -320,7 +341,10 @@ export default function App() {
   const [transactions, setTransactions] = useState<any[]>([]);
   const [scheduledPayments, setScheduledPayments] = useState<any[]>([]);
   const [casheaPlans, setCasheaPlans] = useState<any[]>([]);
+
+  // Datos Compartidos en Pareja (Recibos 50/50 + Cashea Compartido)
   const [sharedBills, setSharedBills] = useState<any[]>([]);
+  const [sharedCasheaPlans, setSharedCasheaPlans] = useState<any[]>([]);
 
   // UI & Modales
   const [activeTab, setActiveTab] = useState('dashboard');
@@ -332,11 +356,13 @@ export default function App() {
   const [showNotifDrawer, setShowNotifDrawer] = useState(false);
   const [showRatesModal, setShowRatesModal] = useState(false);
   const [showTxModal, setShowTxModal] = useState(false);
+  const [editingTx, setEditingTx] = useState<any | null>(null);
   const [showBankModal, setShowBankModal] = useState(false);
   const [editingBank, setEditingBank] = useState<BankAccount | null>(null);
   const [showPayModal, setShowPayModal] = useState(false);
   const [showCasheaModal, setShowCasheaModal] = useState(false);
   const [showSharedModal, setShowSharedModal] = useState(false);
+  const [showSharedCasheaModal, setShowSharedCasheaModal] = useState(false);
   const [showPartnerLinkModal, setShowPartnerLinkModal] = useState(false);
   const [showInstallModal, setShowInstallModal] = useState(false);
 
@@ -346,7 +372,7 @@ export default function App() {
   };
 
   const usernameToEmail = (uname: string) => {
-    const clean = uname.trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
+    const clean = uname.trim().toLowerCase().replace(/[^a-z0-9@._-]/g, '');
     return clean.includes('@') ? clean : `${clean}@liquidao.app`;
   };
 
@@ -360,13 +386,69 @@ export default function App() {
         setScheduledPayments([]);
         setCasheaPlans([]);
         setSharedBills([]);
+        setSharedCasheaPlans([]);
         setAuthLoading(false);
       }
     });
     return () => unsub();
   }, []);
 
-  // Escuchar documento privado del usuario + migración automática a multi-banco
+  // ============================================================================
+  // CIERRE DE SESIÓN AUTOMÁTICO POR INACTIVIDAD (10 MINUTOS)
+  // ============================================================================
+  useEffect(() => {
+    if (!authUser) return;
+
+    const INACTIVITY_LIMIT_MS = 10 * 60 * 1000; // 10 minutos
+    let inactivityTimer: ReturnType<typeof setTimeout>;
+
+    const handleAutoLogout = async () => {
+      setShowThemeModal(false);
+      setShowNotifDrawer(false);
+      setShowRatesModal(false);
+      setShowTxModal(false);
+      setShowBankModal(false);
+      setShowPayModal(false);
+      setShowCasheaModal(false);
+      setShowSharedModal(false);
+      setShowSharedCasheaModal(false);
+      setShowPartnerLinkModal(false);
+      setShowInstallModal(false);
+      setShowPasswordModal(false);
+
+      await signOut(auth);
+      notify('Sesión cerrada automáticamente tras 10 minutos de inactividad.', 'error');
+    };
+
+    const resetTimer = () => {
+      clearTimeout(inactivityTimer);
+      inactivityTimer = setTimeout(handleAutoLogout, INACTIVITY_LIMIT_MS);
+    };
+
+    const activityEvents = [
+      'mousedown',
+      'mousemove',
+      'keydown',
+      'scroll',
+      'touchstart',
+      'click'
+    ];
+
+    activityEvents.forEach((event) =>
+      window.addEventListener(event, resetTimer, { passive: true })
+    );
+
+    resetTimer();
+
+    return () => {
+      clearTimeout(inactivityTimer);
+      activityEvents.forEach((event) =>
+        window.removeEventListener(event, resetTimer)
+      );
+    };
+  }, [authUser]);
+
+  // Escuchar documento privado del usuario + migración transparente
   useEffect(() => {
     if (!authUser) return;
     const userRef = doc(db, 'users', authUser.uid);
@@ -384,7 +466,6 @@ export default function App() {
           if (Array.isArray(data.bankAccounts) && data.bankAccounts.length > 0) {
             setBankAccounts(data.bankAccounts);
           } else {
-            // Migración transparente si venía de una sola cuenta
             const legacyBank =
               data.payroll?.bankName || '0102 - Banco de Venezuela (BDV)';
             const initialBank: BankAccount[] = [
@@ -415,17 +496,22 @@ export default function App() {
     return [userProfile.uid, userProfile.linkedPartnerUid].sort().join('__');
   }, [userProfile?.uid, userProfile?.linkedPartnerUid]);
 
+  // Escuchar Pagos Compartidos y Cashea Compartido en tiempo real
   useEffect(() => {
     if (!pairKey) {
       setSharedBills([]);
+      setSharedCasheaPlans([]);
       return;
     }
     const pairRef = doc(db, 'sharedPairs', pairKey);
     const unsub = onSnapshot(pairRef, (snap) => {
       if (snap.exists()) {
-        setSharedBills(snap.data().bills || []);
+        const d = snap.data();
+        setSharedBills(d.bills || []);
+        setSharedCasheaPlans(d.sharedCasheaPlans || []);
       } else {
         setSharedBills([]);
+        setSharedCasheaPlans([]);
       }
     });
     return () => unsub();
@@ -442,11 +528,12 @@ export default function App() {
   };
 
   // ============================================================================
-  // REGISTRO E INICIO DE SESIÓN
+  // REGISTRO, INICIO DE SESIÓN Y RECUPERACIÓN / CAMBIO DE CONTRASEÑA
   // ============================================================================
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError('');
+    setAuthSuccessMsg('');
     setAuthSubmitting(true);
 
     try {
@@ -479,13 +566,17 @@ export default function App() {
         await setDoc(doc(db, 'users', cred.user.uid), {
           name: authForm.name.trim(),
           username: authForm.username.trim().toLowerCase(),
+          authEmail: email,
+          recoveryEmail: authForm.recoveryEmail.trim().toLowerCase() || null,
           partnerCode,
           linkedPartnerUid: null,
           linkedPartnerName: null,
           bankAccounts: [defaultBank],
           payroll: {
-            frequency: 'quincenal', // 'quincenal' | 'semanal'
+            frequency: 'quincenal',
             cycleAmountUSD: 0,
+            cycleAmountBs: 0,
+            cycleInputCurrency: 'BS',
             bankId: defaultBank.id,
             bankName: defaultBank.bankName
           },
@@ -501,7 +592,7 @@ export default function App() {
       }
     } catch (err: any) {
       if (err.code === 'auth/email-already-in-use') {
-        setAuthError('Ese nombre de usuario ya está registrado.');
+        setAuthError('Ese nombre de usuario o correo ya está registrado.');
       } else if (
         err.code === 'auth/invalid-credential' ||
         err.code === 'auth/user-not-found' ||
@@ -513,6 +604,143 @@ export default function App() {
       }
     } finally {
       setAuthSubmitting(false);
+    }
+  };
+
+  // Recuperar contraseña desde la pantalla de login
+  const handleForgotPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError('');
+    setAuthSuccessMsg('');
+    setRecoveredUsernameHint('');
+    setAuthSubmitting(true);
+
+    try {
+      if (recoveryMethod === 'email') {
+        const inputVal = recoveryForm.emailOrUser.trim().toLowerCase();
+        if (!inputVal) {
+          setAuthError('Ingresa tu correo electrónico o tu usuario.');
+          setAuthSubmitting(false);
+          return;
+        }
+
+        let targetEmail = '';
+        if (inputVal.includes('@')) {
+          targetEmail = inputVal;
+        } else {
+          // Buscar si el usuario registró un correo de recuperación en Firestore
+          const q = query(collection(db, 'users'), where('username', '==', inputVal));
+          const snap = await getDocs(q);
+          if (!snap.empty) {
+            const uData = snap.docs[0].data();
+            targetEmail =
+              uData.recoveryEmail ||
+              (uData.authEmail && !uData.authEmail.endsWith('@liquidao.app')
+                ? uData.authEmail
+                : '');
+          }
+        }
+
+        if (!targetEmail || targetEmail.endsWith('@liquidao.app')) {
+          setAuthError(
+            'Esta cuenta no tiene un correo real asociado para enviar el enlace. Usa la pestaña "Con Código de Pareja" o regístrate con tu correo real.'
+          );
+          setAuthSubmitting(false);
+          return;
+        }
+
+        await sendPasswordResetEmail(auth, targetEmail);
+        setAuthSuccessMsg(
+          `¡Listo! Enviamos un enlace de restablecimiento de contraseña a ${targetEmail}. Revisa tu bandeja de entrada o spam.`
+        );
+      } else {
+        // Verificación por Código de Pareja
+        const code = recoveryForm.partnerCode.trim().toUpperCase();
+        if (!code) {
+          setAuthError('Ingresa tu Código Único de Pareja (ej. MAR-412).');
+          setAuthSubmitting(false);
+          return;
+        }
+        const q = query(collection(db, 'users'), where('partnerCode', '==', code));
+        const snap = await getDocs(q);
+        if (snap.empty) {
+          setAuthError('No encontramos ninguna cuenta con ese Código de Pareja.');
+        } else {
+          const uData = snap.docs[0].data();
+          setRecoveredUsernameHint(
+            `Cuenta verificada: ${uData.name} (Usuario: @${uData.username}). ${
+              uData.recoveryEmail
+                ? `Su correo de recuperación registrado es ${uData.recoveryEmail}.`
+                : 'Esta cuenta no tenía correo real vinculado; una vez entres puedes cambiar la clave o agregar tu correo en el ícono de Llave (🔑).'
+            }`
+          );
+        }
+      }
+    } catch (err: any) {
+      if (err.code === 'auth/user-not-found') {
+        setAuthError('No existe una cuenta registrada con ese correo electrónico.');
+      } else if (err.code === 'auth/invalid-email') {
+        setAuthError('El formato del correo electrónico no es válido.');
+      } else {
+        setAuthError('No se pudo procesar la solicitud. Intenta de nuevo.');
+      }
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  // Cambiar contraseña y/o correo de recuperación estando dentro de la app
+  const handleChangePasswordInsideApp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!authUser) return;
+
+    if (passwordChangeForm.newPassword.length < 6) {
+      notify('La nueva contraseña debe tener al menos 6 caracteres.', 'error');
+      return;
+    }
+    if (passwordChangeForm.newPassword !== passwordChangeForm.confirmPassword) {
+      notify('La nueva contraseña y su confirmación no coinciden.', 'error');
+      return;
+    }
+    if (!passwordChangeForm.currentPassword) {
+      notify('Ingresa tu contraseña actual para confirmar.', 'error');
+      return;
+    }
+
+    setPasswordChangeSubmitting(true);
+    try {
+      const credential = EmailAuthProvider.credential(
+        authUser.email,
+        passwordChangeForm.currentPassword
+      );
+      await reauthenticateWithCredential(authUser, credential);
+      await updatePassword(authUser, passwordChangeForm.newPassword);
+
+      if (passwordChangeForm.recoveryEmail.trim()) {
+        await saveUserCloudData({
+          recoveryEmail: passwordChangeForm.recoveryEmail.trim().toLowerCase()
+        });
+      }
+
+      setShowPasswordModal(false);
+      setPasswordChangeForm({
+        currentPassword: '',
+        newPassword: '',
+        confirmPassword: '',
+        recoveryEmail: ''
+      });
+      notify('¡Contraseña actualizada con éxito!');
+    } catch (err: any) {
+      if (
+        err.code === 'auth/wrong-password' ||
+        err.code === 'auth/invalid-credential'
+      ) {
+        notify('La contraseña actual es incorrecta.', 'error');
+      } else {
+        notify('Error al cambiar la contraseña. Intenta de nuevo.', 'error');
+      }
+    } finally {
+      setPasswordChangeSubmitting(false);
     }
   };
 
@@ -587,7 +815,7 @@ export default function App() {
   }, [userProfile?.uid]);
 
   // ============================================================================
-  // GESTIÓN DE CUENTAS BANCARIAS (AGREGAR, EDITAR SALDO MANUAL, ELIMINAR)
+  // GESTIÓN DE CUENTAS BANCARIAS
   // ============================================================================
   const [bankForm, setBankForm] = useState({
     bankName: VENEZUELAN_BANK_OPTIONS[0],
@@ -668,12 +896,55 @@ export default function App() {
   };
 
   // ============================================================================
-  // FILTROS Y CÁLCULOS (CONSOLIDADO BANCOS + CICLO QUINCENAL/SEMANAL)
+  // FILTROS Y CÁLCULOS (CONSOLIDADO BANCOS + CICLO QUINCENAL/SEMANAL CORREGIDO)
   // ============================================================================
   const [selectedMonth, setSelectedMonth] = useState(() => new Date().toISOString().slice(0, 7));
   const [filterType, setFilterType] = useState('todos');
   const [filterBank, setFilterBank] = useState('todos');
   const [searchQuery, setSearchQuery] = useState('');
+
+  const [cycleInputRaw, setCycleInputRaw] = useState('');
+  const [cycleCurrency, setCycleCurrency] = useState<'BS' | 'USD'>('BS');
+
+  useEffect(() => {
+    if (!userProfile?.payroll) return;
+    const savedCurr: 'BS' | 'USD' = userProfile.payroll.cycleInputCurrency || 'BS';
+    setCycleCurrency(savedCurr);
+    if (savedCurr === 'BS') {
+      const bsVal =
+        userProfile.payroll.cycleAmountBs ??
+        Number(((Number(userProfile.payroll.cycleAmountUSD) || 0) * rates.bcvUsd).toFixed(2));
+      setCycleInputRaw(bsVal > 0 ? String(bsVal) : '');
+    } else {
+      const usdVal = Number(userProfile.payroll.cycleAmountUSD) || 0;
+      setCycleInputRaw(usdVal > 0 ? String(usdVal) : '');
+    }
+  }, [userProfile?.uid]);
+
+  const handleSaveCycleBase = async (rawVal: string, curr: 'BS' | 'USD') => {
+    setCycleInputRaw(rawVal);
+    setCycleCurrency(curr);
+    const parsed = parseAmountInput(rawVal);
+    const usdVal =
+      curr === 'USD'
+        ? Number(parsed.toFixed(2))
+        : rates.bcvUsd > 0
+        ? Number((parsed / rates.bcvUsd).toFixed(2))
+        : 0;
+    const bsVal =
+      curr === 'BS'
+        ? Number(parsed.toFixed(2))
+        : Number((parsed * rates.bcvUsd).toFixed(2));
+
+    await saveUserCloudData({
+      payroll: {
+        ...userProfile?.payroll,
+        cycleAmountUSD: usdVal,
+        cycleAmountBs: bsVal,
+        cycleInputCurrency: curr
+      }
+    });
+  };
 
   const sortedTransactions = useMemo(
     () => [...transactions].sort((a, b) => b.date.localeCompare(a.date)),
@@ -700,7 +971,6 @@ export default function App() {
     });
   }, [monthTransactions, filterType, filterBank, searchQuery]);
 
-  // Suma consolidada de todos los bancos agregados
   const consolidatedBanks = useMemo(() => {
     const totalUSD = bankAccounts.reduce((acc, b) => acc + (Number(b.balanceUSD) || 0), 0);
     return {
@@ -709,7 +979,6 @@ export default function App() {
     };
   }, [bankAccounts, rates.bcvUsd]);
 
-  // Cálculo independiente de Nómina (Quincenal o Semanal) vs Saldo Real en Bancos
   const payrollCycleStats = useMemo(() => {
     const freq: 'quincenal' | 'semanal' =
       userProfile?.payroll?.frequency === 'semanal' ? 'semanal' : 'quincenal';
@@ -719,23 +988,43 @@ export default function App() {
       (t) => t.date >= windowInfo.startStr && t.date <= windowInfo.endStr
     );
 
-    const payrollIncomesUSD = cycleTxs
-      .filter((t) => t.kind === 'income' && t.isPayrollEntry)
-      .reduce((sum, t) => sum + (Number(t.amountUSD) || 0), 0);
+    const payrollIncomes = cycleTxs.filter((t) => t.kind === 'income' && t.isPayrollEntry);
+    const payrollIncomesUSD = payrollIncomes.reduce(
+      (sum, t) => sum + (Number(t.amountUSD) || 0),
+      0
+    );
+    const payrollIncomesBs = payrollIncomes.reduce(
+      (sum, t) => sum + (Number(t.amountBs) || (Number(t.amountUSD) || 0) * rates.bcvUsd),
+      0
+    );
 
-    const baseBudgetUSD =
-      payrollIncomesUSD > 0
-        ? payrollIncomesUSD
-        : Number(userProfile?.payroll?.cycleAmountUSD) || 0;
+    const configuredUSD = Number(userProfile?.payroll?.cycleAmountUSD) || 0;
+    const configuredBs =
+      Number(userProfile?.payroll?.cycleAmountBs) || configuredUSD * rates.bcvUsd;
 
-    const spentFromPayrollUSD = cycleTxs
-      .filter((t) => t.kind === 'expense' && t.affectsPayroll !== false)
-      .reduce((sum, t) => sum + (Number(t.amountUSD) || 0), 0);
+    const baseBudgetUSD = payrollIncomesUSD > 0 ? payrollIncomesUSD : configuredUSD;
+    const baseBudgetBs = payrollIncomesBs > 0 ? payrollIncomesBs : configuredBs;
+
+    const payrollExpenses = cycleTxs.filter(
+      (t) => t.kind === 'expense' && t.affectsPayroll !== false
+    );
+    const spentFromPayrollUSD = payrollExpenses.reduce(
+      (sum, t) => sum + (Number(t.amountUSD) || 0),
+      0
+    );
+    const spentFromPayrollBs = payrollExpenses.reduce(
+      (sum, t) => sum + (Number(t.amountBs) || (Number(t.amountUSD) || 0) * rates.bcvUsd),
+      0
+    );
 
     const remainingUSD = baseBudgetUSD - spentFromPayrollUSD;
+    const remainingBs = baseBudgetBs - spentFromPayrollBs;
+
     const pctUsed =
-      baseBudgetUSD > 0
-        ? Math.min(100, Math.max(0, Math.round((spentFromPayrollUSD / baseBudgetUSD) * 100)))
+      baseBudgetBs > 0
+        ? Math.min(100, Math.max(0, Math.round((spentFromPayrollBs / baseBudgetBs) * 100)))
+        : spentFromPayrollBs > 0
+        ? 100
         : 0;
 
     return {
@@ -743,11 +1032,14 @@ export default function App() {
       periodName: freq === 'semanal' ? 'Semana' : 'Quincena',
       windowLabel: windowInfo.label,
       baseBudgetUSD,
+      baseBudgetBs,
       spentFromPayrollUSD,
+      spentFromPayrollBs,
       remainingUSD,
+      remainingBs,
       pctUsed
     };
-  }, [transactions, userProfile?.payroll]);
+  }, [transactions, userProfile?.payroll, rates.bcvUsd]);
 
   const summary = useMemo(() => {
     let monthIncomeUSD = 0;
@@ -852,11 +1144,36 @@ export default function App() {
         });
       });
 
+    sharedCasheaPlans.forEach((plan) => {
+      plan.installments.forEach((inst: any) => {
+        if (inst.dueDate > limitStr) return;
+        if (plan.splitMode === 'half_each') {
+          if (!inst.paidBy?.[userProfile.uid]) {
+            alerts.push({
+              id: `shcsh_${plan.id}_${inst.number}`,
+              title: `Cashea Pareja ${plan.storeName} C${inst.number} (Tu 50%)`,
+              amountUSD: inst.amountUSD / 2,
+              dueDate: inst.dueDate,
+              label: `Vence: ${inst.dueDate}`
+            });
+          }
+        } else if (inst.assignedUid === userProfile.uid && !inst.paid) {
+          alerts.push({
+            id: `shcsh_${plan.id}_${inst.number}`,
+            title: `Cashea Pareja ${plan.storeName} (Tu Cuota ${inst.number})`,
+            amountUSD: inst.amountUSD,
+            dueDate: inst.dueDate,
+            label: `Vence: ${inst.dueDate}`
+          });
+        }
+      });
+    });
+
     return alerts.sort((a, b) => a.dueDate.localeCompare(b.dueDate));
-  }, [scheduledPayments, casheaPlans, sharedBills, userProfile]);
+  }, [scheduledPayments, casheaPlans, sharedBills, sharedCasheaPlans, userProfile]);
 
   // ============================================================================
-  // FORMULARIO DE MOVIMIENTOS (CON BANCO ESPECÍFICO Y JUSTIFICACIÓN NÓMINA VS EXTRA)
+  // FORMULARIO DE MOVIMIENTOS (CREAR Y EDITAR SIN BORRAR)
   // ============================================================================
   const [txForm, setTxForm] = useState({
     kind: 'expense',
@@ -870,8 +1187,8 @@ export default function App() {
     date: new Date().toISOString().split('T')[0],
     bankId: '',
     paymentMethod: 'Pago Móvil',
-    affectsPayroll: true, // Si es gasto: ¿descuenta de la quincena/semana?
-    isPayrollEntry: true // Si es ingreso: ¿es pago de nómina o entrada extra/terceros?
+    affectsPayroll: true,
+    isPayrollEntry: true
   });
 
   useEffect(() => {
@@ -879,6 +1196,47 @@ export default function App() {
       setTxForm((p) => ({ ...p, bankId: bankAccounts[0].id }));
     }
   }, [bankAccounts]);
+
+  const openNewTxModal = () => {
+    setEditingTx(null);
+    setTxForm({
+      kind: 'expense',
+      expenseType: 'variable',
+      category: 'Supermercado / Mercado',
+      description: '',
+      inputCurrency: 'BS',
+      rawAmount: '',
+      rateChoice: 'bcvUsd',
+      customRateRaw: '',
+      date: new Date().toISOString().split('T')[0],
+      bankId: bankAccounts[0]?.id || '',
+      paymentMethod: 'Pago Móvil',
+      affectsPayroll: true,
+      isPayrollEntry: true
+    });
+    setShowTxModal(true);
+  };
+
+  const openEditTxModal = (tx: any) => {
+    setEditingTx(tx);
+    const hasBs = Number(tx.amountBs) > 0;
+    setTxForm({
+      kind: tx.kind || 'expense',
+      expenseType: tx.expenseType === 'ingreso' ? 'variable' : tx.expenseType || 'variable',
+      category: tx.category || 'Supermercado / Mercado',
+      description: tx.description || '',
+      inputCurrency: hasBs ? 'BS' : 'USD',
+      rawAmount: hasBs ? String(tx.amountBs) : String(tx.amountUSD),
+      rateChoice: 'bcvUsd',
+      customRateRaw: '',
+      date: tx.date || new Date().toISOString().split('T')[0],
+      bankId: tx.bankId || bankAccounts[0]?.id || '',
+      paymentMethod: tx.paymentMethod || 'Pago Móvil',
+      affectsPayroll: tx.affectsPayroll !== false,
+      isPayrollEntry: !!tx.isPayrollEntry
+    });
+    setShowTxModal(true);
+  };
 
   const activeCalcRate = useMemo(() => {
     if (txForm.rateChoice === 'custom') {
@@ -916,8 +1274,34 @@ export default function App() {
     const amountBs = Number(txCalculated.bs.toFixed(2));
     const isIncome = txForm.kind === 'income';
 
-    const newTx = {
-      id: `tx_${Date.now()}`,
+    let workingBanks = [...bankAccounts];
+    if (editingTx) {
+      workingBanks = workingBanks.map((b) => {
+        if (editingTx.bankId && b.id === editingTx.bankId) {
+          const reverseDelta =
+            editingTx.kind === 'income' ? -editingTx.amountUSD : editingTx.amountUSD;
+          return {
+            ...b,
+            balanceUSD: Number((b.balanceUSD + reverseDelta).toFixed(2))
+          };
+        }
+        return b;
+      });
+    }
+
+    workingBanks = workingBanks.map((b) => {
+      if (targetBank && b.id === targetBank.id) {
+        const delta = isIncome ? amountUSD : -amountUSD;
+        return {
+          ...b,
+          balanceUSD: Number((b.balanceUSD + delta).toFixed(2))
+        };
+      }
+      return b;
+    });
+
+    const txRecord = {
+      id: editingTx ? editingTx.id : `tx_${Date.now()}`,
       kind: txForm.kind,
       expenseType: isIncome ? 'ingreso' : txForm.expenseType,
       category: txForm.category,
@@ -936,32 +1320,26 @@ export default function App() {
       isPayrollEntry: isIncome ? txForm.isPayrollEntry : false
     };
 
-    // Actualizar automáticamente el saldo del banco seleccionado
-    const updatedBanks = bankAccounts.map((b) => {
-      if (targetBank && b.id === targetBank.id) {
-        const delta = isIncome ? amountUSD : -amountUSD;
-        return {
-          ...b,
-          balanceUSD: Number((b.balanceUSD + delta).toFixed(2))
-        };
-      }
-      return b;
-    });
+    const updatedTransactions = editingTx
+      ? transactions.map((t) => (t.id === editingTx.id ? txRecord : t))
+      : [txRecord, ...transactions];
 
     await saveUserCloudData({
-      transactions: [newTx, ...transactions],
-      bankAccounts: updatedBanks
+      transactions: updatedTransactions,
+      bankAccounts: workingBanks
     });
 
     setShowTxModal(false);
+    setEditingTx(null);
     setTxForm((prev) => ({ ...prev, description: '', rawAmount: '' }));
     notify(
-      `${isIncome ? 'Entrada justificada' : 'Gasto registrado'}: ${formatBs(amountBs)}`
+      editingTx
+        ? 'Movimiento y justificación actualizados'
+        : `${isIncome ? 'Entrada justificada' : 'Gasto registrado'}: ${formatBs(amountBs)}`
     );
   };
 
   const handleDeleteTransaction = async (tx: any) => {
-    // Revertir saldo en el banco asociado si existe
     const updatedBanks = bankAccounts.map((b) => {
       if (tx.bankId && b.id === tx.bankId) {
         const reverseDelta = tx.kind === 'income' ? -tx.amountUSD : tx.amountUSD;
@@ -980,13 +1358,16 @@ export default function App() {
     notify('Movimiento eliminado y saldo ajustado');
   };
 
-  // --- Cashea ---
+  // ============================================================================
+  // CASHEA INDIVIDUAL (CUOTAS FLEXIBLES: 3, 6, 9, 12 O PERSONALIZADO)
+  // ============================================================================
   const [casheaForm, setCasheaForm] = useState({
     storeName: '',
     itemDescription: '',
     totalRaw: '',
     initialRaw: '',
     installmentsCount: 3,
+    customCountRaw: '',
     firstDueDate: addDaysToDate(new Date().toISOString().split('T')[0], 14)
   });
 
@@ -994,10 +1375,14 @@ export default function App() {
     e.preventDefault();
     const totalUSD = parseAmountInput(casheaForm.totalRaw);
     const initialPaidUSD = parseAmountInput(casheaForm.initialRaw);
-    if (!casheaForm.storeName.trim() || totalUSD <= 0) return;
+    const count =
+      casheaForm.installmentsCount === 0
+        ? Math.max(1, Math.round(parseAmountInput(casheaForm.customCountRaw)))
+        : Number(casheaForm.installmentsCount);
+
+    if (!casheaForm.storeName.trim() || totalUSD <= 0 || count < 1) return;
 
     const financedUSD = Math.max(0, totalUSD - initialPaidUSD);
-    const count = Number(casheaForm.installmentsCount);
     const eachQuotaUSD = Number((financedUSD / count).toFixed(2));
 
     const installments = Array.from({ length: count }, (_, idx) => ({
@@ -1026,6 +1411,7 @@ export default function App() {
       totalRaw: '',
       initialRaw: '',
       installmentsCount: 3,
+      customCountRaw: '',
       firstDueDate: addDaysToDate(new Date().toISOString().split('T')[0], 14)
     });
     notify(`Plan Cashea de ${count} cuotas guardado`);
@@ -1079,7 +1465,9 @@ export default function App() {
     notify(`Cuota ${quotaNumber} pagada (${formatUSD(quota.amountUSD)})`);
   };
 
-  // --- Pagos Programados ---
+  // ============================================================================
+  // PAGOS PROGRAMADOS
+  // ============================================================================
   const [payForm, setPayForm] = useState({
     title: '',
     rawAmount: '',
@@ -1159,7 +1547,9 @@ export default function App() {
     notify(isNowPaid ? 'Pago marcado como realizado' : 'Marcado como pendiente');
   };
 
-  // --- Vinculación de Pareja y Pagos Compartidos 50/50 ---
+  // ============================================================================
+  // PAREJA: RECIBOS 50/50 + CASHEA COMPARTIDO (TODOS LOS NIVELES / CUOTAS)
+  // ============================================================================
   const [partnerCodeInput, setPartnerCodeInput] = useState('');
   const [sharedCalendarMonth, setSharedCalendarMonth] = useState(() =>
     new Date().toISOString().slice(0, 7)
@@ -1168,6 +1558,18 @@ export default function App() {
     title: '',
     rawTotalUSD: '',
     dueDate: new Date().toISOString().split('T')[0]
+  });
+
+  const [sharedCasheaForm, setSharedCasheaForm] = useState({
+    storeName: '',
+    itemDescription: '',
+    accountOwner: 'me' as 'me' | 'partner',
+    totalRaw: '',
+    initialRaw: '',
+    installmentsCount: 6,
+    customCountRaw: '',
+    splitMode: 'alternate' as 'half_each' | 'alternate' | 'blocks',
+    firstDueDate: addDaysToDate(new Date().toISOString().split('T')[0], 14)
   });
 
   const handleLinkPartnerByCode = async (e: React.FormEvent) => {
@@ -1296,6 +1698,211 @@ export default function App() {
     );
   };
 
+  const handleCreateSharedCasheaPlan = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pairKey || !userProfile) return;
+
+    const totalUSD = parseAmountInput(sharedCasheaForm.totalRaw);
+    const initialPaidUSD = parseAmountInput(sharedCasheaForm.initialRaw);
+    const count =
+      sharedCasheaForm.installmentsCount === 0
+        ? Math.max(1, Math.round(parseAmountInput(sharedCasheaForm.customCountRaw)))
+        : Number(sharedCasheaForm.installmentsCount);
+
+    if (!sharedCasheaForm.storeName.trim() || totalUSD <= 0 || count < 1) return;
+
+    const financedUSD = Math.max(0, totalUSD - initialPaidUSD);
+    const eachQuotaUSD = Number((financedUSD / count).toFixed(2));
+    const halfCount = Math.ceil(count / 2);
+
+    const installments = Array.from({ length: count }, (_, idx) => {
+      let assignedUid = userProfile.uid;
+      let assignedName = userProfile.name;
+
+      if (sharedCasheaForm.splitMode === 'alternate') {
+        const isMe = idx % 2 === 0;
+        assignedUid = isMe ? userProfile.uid : userProfile.linkedPartnerUid;
+        assignedName = isMe ? userProfile.name : userProfile.linkedPartnerName;
+      } else if (sharedCasheaForm.splitMode === 'blocks') {
+        const isMe = idx < halfCount;
+        assignedUid = isMe ? userProfile.uid : userProfile.linkedPartnerUid;
+        assignedName = isMe ? userProfile.name : userProfile.linkedPartnerName;
+      }
+
+      return {
+        number: idx + 1,
+        amountUSD: eachQuotaUSD,
+        dueDate: addDaysToDate(sharedCasheaForm.firstDueDate, idx * 14),
+        assignedUid,
+        assignedName,
+        paid: false,
+        paidBy: {
+          [userProfile.uid]: false,
+          [userProfile.linkedPartnerUid]: false
+        }
+      };
+    });
+
+    const ownerName =
+      sharedCasheaForm.accountOwner === 'me'
+        ? userProfile.name
+        : userProfile.linkedPartnerName;
+
+    const newSharedPlan = {
+      id: `shcsh_${Date.now()}`,
+      storeName: sharedCasheaForm.storeName.trim(),
+      itemDescription: sharedCasheaForm.itemDescription.trim() || 'Compra Conjunta Cashea',
+      accountOwnerName: ownerName,
+      totalUSD,
+      initialPaidUSD,
+      financedUSD,
+      installmentsCount: count,
+      splitMode: sharedCasheaForm.splitMode,
+      installments
+    };
+
+    await setDoc(
+      doc(db, 'sharedPairs', pairKey),
+      { sharedCasheaPlans: [newSharedPlan, ...sharedCasheaPlans] },
+      { merge: true }
+    );
+
+    setShowSharedCasheaModal(false);
+    setSharedCasheaForm({
+      storeName: '',
+      itemDescription: '',
+      accountOwner: 'me',
+      totalRaw: '',
+      initialRaw: '',
+      installmentsCount: 6,
+      customCountRaw: '',
+      splitMode: 'alternate',
+      firstDueDate: addDaysToDate(new Date().toISOString().split('T')[0], 14)
+    });
+    notify(`Cashea compartido de ${count} cuotas sincronizado con ${userProfile.linkedPartnerName}`);
+  };
+
+  const handlePaySharedCasheaInstallment = async (planId: string, quotaNumber: number) => {
+    if (!pairKey || !userProfile) return;
+    const plan = sharedCasheaPlans.find((p) => p.id === planId);
+    if (!plan) return;
+    const quota = plan.installments.find((i: any) => i.number === quotaNumber);
+    if (!quota) return;
+
+    const today = new Date().toISOString().split('T')[0];
+    const primaryBank = bankAccounts[0];
+
+    if (plan.splitMode === 'half_each') {
+      if (quota.paidBy?.[userProfile.uid]) return;
+      const myHalfUSD = Number((quota.amountUSD / 2).toFixed(2));
+
+      const updatedPlans = sharedCasheaPlans.map((p) =>
+        p.id === planId
+          ? {
+              ...p,
+              installments: p.installments.map((inst: any) =>
+                inst.number === quotaNumber
+                  ? {
+                      ...inst,
+                      paidBy: { ...inst.paidBy, [userProfile.uid]: true }
+                    }
+                  : inst
+              )
+            }
+          : p
+      );
+
+      const tx = {
+        id: `tx_${Date.now()}`,
+        kind: 'expense',
+        expenseType: 'cashea',
+        category: 'Cashea Compartido',
+        description: `Mi 50% Cuota ${quota.number}/${plan.installmentsCount} Cashea Pareja - ${plan.storeName}`,
+        amountUSD: myHalfUSD,
+        amountBs: Number((myHalfUSD * rates.bcvUsd).toFixed(2)),
+        rateUsed: rates.bcvUsd,
+        rateLabel: 'BCV $',
+        date: today,
+        bankId: primaryBank?.id || '',
+        bankName: primaryBank?.bankName || 'Banco Principal',
+        paymentMethod: 'Cashea Compartido',
+        affectsPayroll: true
+      };
+
+      const updatedBanks = bankAccounts.map((b, idx) =>
+        idx === 0 ? { ...b, balanceUSD: Number((b.balanceUSD - myHalfUSD).toFixed(2)) } : b
+      );
+
+      await setDoc(
+        doc(db, 'sharedPairs', pairKey),
+        { sharedCasheaPlans: updatedPlans },
+        { merge: true }
+      );
+      await saveUserCloudData({
+        transactions: [tx, ...transactions],
+        bankAccounts: updatedBanks
+      });
+      notify(`Tu 50% de la cuota ${quotaNumber} pagado (${formatUSD(myHalfUSD)})`);
+    } else {
+      if (quota.paid) return;
+      const updatedPlans = sharedCasheaPlans.map((p) =>
+        p.id === planId
+          ? {
+              ...p,
+              installments: p.installments.map((inst: any) =>
+                inst.number === quotaNumber
+                  ? { ...inst, paid: true, paidByName: userProfile.name, paidDate: today }
+                  : inst
+              )
+            }
+          : p
+      );
+
+      const tx = {
+        id: `tx_${Date.now()}`,
+        kind: 'expense',
+        expenseType: 'cashea',
+        category: 'Cashea Compartido',
+        description: `Cuota ${quota.number}/${plan.installmentsCount} Cashea Pareja - ${plan.storeName}`,
+        amountUSD: quota.amountUSD,
+        amountBs: Number((quota.amountUSD * rates.bcvUsd).toFixed(2)),
+        rateUsed: rates.bcvUsd,
+        rateLabel: 'BCV $',
+        date: today,
+        bankId: primaryBank?.id || '',
+        bankName: primaryBank?.bankName || 'Banco Principal',
+        paymentMethod: 'Cashea Compartido',
+        affectsPayroll: true
+      };
+
+      const updatedBanks = bankAccounts.map((b, idx) =>
+        idx === 0
+          ? { ...b, balanceUSD: Number((b.balanceUSD - quota.amountUSD).toFixed(2)) }
+          : b
+      );
+
+      await setDoc(
+        doc(db, 'sharedPairs', pairKey),
+        { sharedCasheaPlans: updatedPlans },
+        { merge: true }
+      );
+      await saveUserCloudData({
+        transactions: [tx, ...transactions],
+        bankAccounts: updatedBanks
+      });
+      notify(`Cuota ${quotaNumber} pagada (${formatUSD(quota.amountUSD)})`);
+    }
+  };
+
+  const handleDeleteSharedCasheaPlan = async (planId: string) => {
+    if (!pairKey) return;
+    await setDoc(
+      doc(db, 'sharedPairs', pairKey),
+      { sharedCasheaPlans: sharedCasheaPlans.filter((p) => p.id !== planId) },
+      { merge: true }
+    );
+  };
+
   const sharedCalendarDays = useMemo(() => {
     const [year, month] = sharedCalendarMonth.split('-').map(Number);
     const firstDay = new Date(year, month - 1, 1).getDay();
@@ -1341,7 +1948,7 @@ export default function App() {
   };
 
   // ============================================================================
-  // PANTALLA DE CARGA O LOGIN / REGISTRO
+  // PANTALLA DE CARGA O LOGIN / REGISTRO / RECUPERAR CONTRASEÑA
   // ============================================================================
   if (authLoading) {
     return (
@@ -1381,117 +1988,324 @@ export default function App() {
             </p>
           </div>
 
-          <div
-            className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl"
-            style={{ backgroundColor: theme.bgMain }}
-          >
-            <button
-              type="button"
-              onClick={() => {
-                setAuthMode('login');
-                setAuthError('');
-              }}
-              className="py-2.5 rounded-xl text-xs font-extrabold flex items-center justify-center gap-1.5 transition"
-              style={
-                authMode === 'login'
-                  ? { backgroundColor: theme.accentPrimary, color: '#ffffff' }
-                  : { color: theme.mutedText }
-              }
-            >
-              <LogIn className="w-3.5 h-3.5" />
-              Iniciar Sesión
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setAuthMode('register');
-                setAuthError('');
-              }}
-              className="py-2.5 rounded-xl text-xs font-extrabold flex items-center justify-center gap-1.5 transition"
-              style={
-                authMode === 'register'
-                  ? { backgroundColor: theme.accentPrimary, color: '#ffffff' }
-                  : { color: theme.mutedText }
-              }
-            >
-              <UserPlus className="w-3.5 h-3.5" />
-              Crear Cuenta
-            </button>
-          </div>
-
-          <form onSubmit={handleAuthSubmit} className="space-y-3.5">
-            {authMode === 'register' && (
-              <div>
-                <label className="block text-xs font-bold mb-1">Tu Nombre</label>
-                <input
-                  type="text"
-                  required
-                  value={authForm.name}
-                  onChange={(e) => setAuthForm({ ...authForm, name: e.target.value })}
-                  placeholder="Ej. María De Los Ángeles"
-                  className="w-full px-3.5 py-2.5 rounded-xl text-sm font-semibold border focus:outline-none"
-                  style={{
-                    backgroundColor: theme.bgMain,
-                    color: theme.textMain,
-                    borderColor: theme.border
+          {authMode !== 'forgot' ? (
+            <>
+              <div
+                className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl"
+                style={{ backgroundColor: theme.bgMain }}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('login');
+                    setAuthError('');
+                    setAuthSuccessMsg('');
                   }}
-                />
+                  className="py-2.5 rounded-xl text-xs font-extrabold flex items-center justify-center gap-1.5 transition"
+                  style={
+                    authMode === 'login'
+                      ? { backgroundColor: theme.accentPrimary, color: '#ffffff' }
+                      : { color: theme.mutedText }
+                  }
+                >
+                  <LogIn className="w-3.5 h-3.5" />
+                  Iniciar Sesión
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('register');
+                    setAuthError('');
+                    setAuthSuccessMsg('');
+                  }}
+                  className="py-2.5 rounded-xl text-xs font-extrabold flex items-center justify-center gap-1.5 transition"
+                  style={
+                    authMode === 'register'
+                      ? { backgroundColor: theme.accentPrimary, color: '#ffffff' }
+                      : { color: theme.mutedText }
+                  }
+                >
+                  <UserPlus className="w-3.5 h-3.5" />
+                  Crear Cuenta
+                </button>
               </div>
-            )}
 
-            <div>
-              <label className="block text-xs font-bold mb-1">Usuario</label>
-              <input
-                type="text"
-                required
-                value={authForm.username}
-                onChange={(e) => setAuthForm({ ...authForm, username: e.target.value })}
-                placeholder="Ej. maria (sin espacios)"
-                className="w-full px-3.5 py-2.5 rounded-xl text-sm font-semibold border focus:outline-none"
-                style={{
-                  backgroundColor: theme.bgMain,
-                  color: theme.textMain,
-                  borderColor: theme.border
-                }}
-              />
+              <form onSubmit={handleAuthSubmit} className="space-y-3.5">
+                {authMode === 'register' && (
+                  <div>
+                    <label className="block text-xs font-bold mb-1">Tu Nombre</label>
+                    <input
+                      type="text"
+                      required
+                      value={authForm.name}
+                      onChange={(e) => setAuthForm({ ...authForm, name: e.target.value })}
+                      placeholder="Ej. María De Los Ángeles"
+                      className="w-full px-3.5 py-2.5 rounded-xl text-sm font-semibold border focus:outline-none"
+                      style={{
+                        backgroundColor: theme.bgMain,
+                        color: theme.textMain,
+                        borderColor: theme.border
+                      }}
+                    />
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-bold mb-1">
+                    {authMode === 'register'
+                      ? 'Usuario o Correo Electrónico'
+                      : 'Usuario o Correo'}
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={authForm.username}
+                    onChange={(e) => setAuthForm({ ...authForm, username: e.target.value })}
+                    placeholder={
+                      authMode === 'register'
+                        ? 'Ej. maria o maria@gmail.com'
+                        : 'Ej. maria o maria@gmail.com'
+                    }
+                    className="w-full px-3.5 py-2.5 rounded-xl text-sm font-semibold border focus:outline-none"
+                    style={{
+                      backgroundColor: theme.bgMain,
+                      color: theme.textMain,
+                      borderColor: theme.border
+                    }}
+                  />
+                </div>
+
+                {authMode === 'register' && (
+                  <div>
+                    <label className="block text-xs font-bold mb-1">
+                      Correo de Recuperación (Recomendado por si olvidas tu clave)
+                    </label>
+                    <input
+                      type="email"
+                      value={authForm.recoveryEmail}
+                      onChange={(e) =>
+                        setAuthForm({ ...authForm, recoveryEmail: e.target.value })
+                      }
+                      placeholder="Ej. tucorreo@gmail.com"
+                      className="w-full px-3.5 py-2.5 rounded-xl text-sm font-semibold border focus:outline-none"
+                      style={{
+                        backgroundColor: theme.bgMain,
+                        color: theme.textMain,
+                        borderColor: theme.border
+                      }}
+                    />
+                  </div>
+                )}
+
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-xs font-bold">
+                      Clave (mínimo 6 caracteres)
+                    </label>
+                    {authMode === 'login' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAuthMode('forgot');
+                          setAuthError('');
+                          setAuthSuccessMsg('');
+                          setRecoveredUsernameHint('');
+                        }}
+                        className="text-[11px] font-bold underline"
+                        style={{ color: theme.accentPrimary }}
+                      >
+                        ¿Olvidaste tu contraseña?
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    type="password"
+                    required
+                    value={authForm.password}
+                    onChange={(e) => setAuthForm({ ...authForm, password: e.target.value })}
+                    placeholder="••••••••"
+                    className="w-full px-3.5 py-2.5 rounded-xl text-sm font-semibold border focus:outline-none"
+                    style={{
+                      backgroundColor: theme.bgMain,
+                      color: theme.textMain,
+                      borderColor: theme.border
+                    }}
+                  />
+                </div>
+
+                {authError && (
+                  <p className="text-xs font-bold text-center" style={{ color: theme.accentAlert }}>
+                    {authError}
+                  </p>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={authSubmitting}
+                  className="w-full py-3 rounded-2xl text-sm font-extrabold text-white shadow-lg transition disabled:opacity-60"
+                  style={{ backgroundColor: theme.accentPrimary }}
+                >
+                  {authSubmitting
+                    ? 'Conectando...'
+                    : authMode === 'register'
+                    ? 'Crear Mi Cuenta Privada'
+                    : 'Entrar a Liquidao'}
+                </button>
+              </form>
+            </>
+          ) : (
+            /* PANTALLA DE RECUPERAR CONTRASEÑA */
+            <div className="space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="text-base font-extrabold flex items-center gap-1.5">
+                  <KeyRound className="w-4 h-4" style={{ color: theme.accentPrimary }} />
+                  Recuperar Acceso
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('login');
+                    setAuthError('');
+                    setAuthSuccessMsg('');
+                  }}
+                  className="text-xs font-bold underline"
+                  style={{ color: theme.mutedText }}
+                >
+                  ← Volver al Login
+                </button>
+              </div>
+
+              <div
+                className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl"
+                style={{ backgroundColor: theme.bgMain }}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRecoveryMethod('email');
+                    setAuthError('');
+                    setAuthSuccessMsg('');
+                  }}
+                  className="py-2 rounded-xl text-[11px] font-extrabold transition"
+                  style={
+                    recoveryMethod === 'email'
+                      ? { backgroundColor: theme.accentPrimary, color: '#fff' }
+                      : { color: theme.mutedText }
+                  }
+                >
+                  Enviar Enlace al Correo
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRecoveryMethod('code');
+                    setAuthError('');
+                    setAuthSuccessMsg('');
+                  }}
+                  className="py-2 rounded-xl text-[11px] font-extrabold transition"
+                  style={
+                    recoveryMethod === 'code'
+                      ? { backgroundColor: theme.accentPrimary, color: '#fff' }
+                      : { color: theme.mutedText }
+                  }
+                >
+                  Verificar Código Pareja
+                </button>
+              </div>
+
+              <form onSubmit={handleForgotPasswordSubmit} className="space-y-3.5">
+                {recoveryMethod === 'email' ? (
+                  <div>
+                    <label className="block text-xs font-bold mb-1">
+                      Correo electrónico o usuario registrado
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={recoveryForm.emailOrUser}
+                      onChange={(e) =>
+                        setRecoveryForm({ ...recoveryForm, emailOrUser: e.target.value })
+                      }
+                      placeholder="Ej. tucorreo@gmail.com o maria"
+                      className="w-full px-3.5 py-2.5 rounded-xl text-sm font-semibold border focus:outline-none"
+                      style={{
+                        backgroundColor: theme.bgMain,
+                        color: theme.textMain,
+                        borderColor: theme.border
+                      }}
+                    />
+                    <p className="text-[11px] mt-1" style={{ color: theme.mutedText }}>
+                      Te enviaremos un enlace seguro para crear una contraseña nueva.
+                    </p>
+                  </div>
+                ) : (
+                  <div>
+                    <label className="block text-xs font-bold mb-1">
+                      Tu Código Único de Pareja
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={recoveryForm.partnerCode}
+                      onChange={(e) =>
+                        setRecoveryForm({
+                          ...recoveryForm,
+                          partnerCode: e.target.value.toUpperCase()
+                        })
+                      }
+                      placeholder="Ej. MAR-412"
+                      className="w-full px-3.5 py-2.5 rounded-xl font-mono text-sm font-bold uppercase border focus:outline-none"
+                      style={{
+                        backgroundColor: theme.bgMain,
+                        color: theme.textMain,
+                        borderColor: theme.border
+                      }}
+                    />
+                    <p className="text-[11px] mt-1" style={{ color: theme.mutedText }}>
+                      Si olvidaste tu usuario o correo, tu pareja puede ver tu código en su app.
+                    </p>
+                  </div>
+                )}
+
+                {authError && (
+                  <p className="text-xs font-bold text-center" style={{ color: theme.accentAlert }}>
+                    {authError}
+                  </p>
+                )}
+
+                {authSuccessMsg && (
+                  <div
+                    className="p-3 rounded-2xl text-xs font-bold text-white"
+                    style={{ backgroundColor: theme.accentPrimary }}
+                  >
+                    {authSuccessMsg}
+                  </div>
+                )}
+
+                {recoveredUsernameHint && (
+                  <div
+                    className="p-3 rounded-2xl text-xs font-bold border"
+                    style={{ backgroundColor: theme.bgMain, borderColor: theme.accentPrimary }}
+                  >
+                    {recoveredUsernameHint}
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={authSubmitting}
+                  className="w-full py-3 rounded-2xl text-sm font-extrabold text-white shadow-lg transition disabled:opacity-60"
+                  style={{ backgroundColor: theme.accentPrimary }}
+                >
+                  {authSubmitting
+                    ? 'Verificando...'
+                    : recoveryMethod === 'email'
+                    ? 'Enviar Correo de Recuperación'
+                    : 'Verificar Mi Cuenta'}
+                </button>
+              </form>
             </div>
-
-            <div>
-              <label className="block text-xs font-bold mb-1">Clave (mínimo 6 caracteres)</label>
-              <input
-                type="password"
-                required
-                value={authForm.password}
-                onChange={(e) => setAuthForm({ ...authForm, password: e.target.value })}
-                placeholder="••••••••"
-                className="w-full px-3.5 py-2.5 rounded-xl text-sm font-semibold border focus:outline-none"
-                style={{
-                  backgroundColor: theme.bgMain,
-                  color: theme.textMain,
-                  borderColor: theme.border
-                }}
-              />
-            </div>
-
-            {authError && (
-              <p className="text-xs font-bold text-center" style={{ color: theme.accentAlert }}>
-                {authError}
-              </p>
-            )}
-
-            <button
-              type="submit"
-              disabled={authSubmitting}
-              className="w-full py-3 rounded-2xl text-sm font-extrabold text-white shadow-lg transition disabled:opacity-60"
-              style={{ backgroundColor: theme.accentPrimary }}
-            >
-              {authSubmitting
-                ? 'Conectando...'
-                : authMode === 'register'
-                ? 'Crear Mi Cuenta Privada'
-                : 'Entrar a Liquidao'}
-            </button>
-          </form>
+          )}
 
           <div
             className="pt-2 border-t flex items-center justify-center gap-2"
@@ -1519,7 +2333,7 @@ export default function App() {
   }
 
   // ============================================================================
-  // INTERFAZ PRINCIPAL DE LIQUIDAO (MULTI-BANCO + CICLO QUINCENAL/SEMANAL)
+  // INTERFAZ PRINCIPAL DE LIQUIDAO
   // ============================================================================
   return (
     <div
@@ -1694,6 +2508,24 @@ export default function App() {
               </span>
             </button>
 
+            {/* Botón Cambiar Contraseña y Correo de Recuperación */}
+            <button
+              onClick={() => {
+                setPasswordChangeForm({
+                  currentPassword: '',
+                  newPassword: '',
+                  confirmPassword: '',
+                  recoveryEmail: userProfile.recoveryEmail || ''
+                });
+                setShowPasswordModal(true);
+              }}
+              className="p-2 rounded-xl border"
+              style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+              title="Cambiar contraseña o correo de recuperación"
+            >
+              <KeyRound className="w-4 h-4" style={{ color: theme.accentPrimary }} />
+            </button>
+
             <button
               onClick={() => setShowInstallModal(true)}
               className="p-2 rounded-xl border hidden sm:flex"
@@ -1722,9 +2554,9 @@ export default function App() {
                 { id: 'dashboard', label: 'Resumen', icon: PieChartIcon },
                 { id: 'movimientos', label: 'Entradas y Salidas', icon: Receipt },
                 { id: 'nomina', label: 'Mis Bancos y Nómina', icon: Landmark },
-                { id: 'cashea', label: 'Cuotas Cashea', icon: ShoppingBag },
+                { id: 'cashea', label: 'Mi Cashea', icon: ShoppingBag },
                 { id: 'pagos', label: 'Mis Pagos', icon: Calendar },
-                { id: 'compartidos', label: 'Compartidos (50/50)', icon: Heart }
+                { id: 'compartidos', label: 'Pareja (50/50 + Cashea)', icon: Heart }
               ].map((tab) => {
                 const Icon = tab.icon;
                 const active = activeTab === tab.id;
@@ -1747,7 +2579,7 @@ export default function App() {
             </div>
 
             <button
-              onClick={() => setShowTxModal(true)}
+              onClick={openNewTxModal}
               className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-white text-xs font-extrabold shadow-sm"
               style={{ backgroundColor: theme.accentPrimary }}
             >
@@ -1798,7 +2630,7 @@ export default function App() {
               style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
             />
             <button
-              onClick={() => setShowTxModal(true)}
+              onClick={openNewTxModal}
               className="md:hidden flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-white text-xs font-extrabold shadow"
               style={{ backgroundColor: theme.accentPrimary }}
             >
@@ -1813,7 +2645,6 @@ export default function App() {
            ================================================================== */}
         {activeTab === 'dashboard' && (
           <div className="space-y-6">
-            {/* BLOQUE PRINCIPAL: SALDO REAL EN BANCOS VS QUINCENA/SEMANA RESTANTE */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               {/* Tarjeta 1: Saldo Total Consolidado en Bancos */}
               <div
@@ -1865,14 +2696,44 @@ export default function App() {
                       className="text-[11px] font-bold underline"
                       style={{ color: theme.mutedText }}
                     >
-                      Configurar ciclo
+                      Configurar monto
                     </button>
                   </div>
 
-                  {renderDualAmount(
-                    payrollCycleStats.remainingUSD,
-                    'lg',
-                    payrollCycleStats.remainingUSD < 0 ? theme.accentAlert : theme.textMain
+                  {payrollCycleStats.baseBudgetBs <= 0 ? (
+                    <div className="py-2">
+                      <p className="text-xs font-bold" style={{ color: theme.mutedText }}>
+                        Aún no has fijado el monto de tu{' '}
+                        {payrollCycleStats.periodName.toLowerCase()}.
+                      </p>
+                      <button
+                        onClick={() => setActiveTab('nomina')}
+                        className="mt-2 px-3 py-1.5 rounded-xl text-xs font-extrabold text-white"
+                        style={{ backgroundColor: theme.accentPrimary }}
+                      >
+                        Fijar Monto de {payrollCycleStats.periodName} →
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <span
+                        className="font-extrabold block text-2xl sm:text-3xl"
+                        style={{
+                          color:
+                            payrollCycleStats.remainingBs < 0
+                              ? theme.accentAlert
+                              : theme.textMain
+                        }}
+                      >
+                        {formatBs(payrollCycleStats.remainingBs)}
+                      </span>
+                      <span
+                        className="font-semibold block text-xs"
+                        style={{ color: theme.mutedText }}
+                      >
+                        {formatUSD(payrollCycleStats.remainingUSD)}
+                      </span>
+                    </>
                   )}
                 </div>
 
@@ -1880,11 +2741,10 @@ export default function App() {
                   <div className="flex justify-between text-[11px] font-bold">
                     <span style={{ color: theme.mutedText }}>
                       Gastado de {payrollCycleStats.periodName.toLowerCase()}:{' '}
-                      {formatBs(payrollCycleStats.spentFromPayrollUSD * rates.bcvUsd)}
+                      {formatBs(payrollCycleStats.spentFromPayrollBs)}
                     </span>
                     <span>
-                      {payrollCycleStats.pctUsed}% de{' '}
-                      {formatBs(payrollCycleStats.baseBudgetUSD * rates.bcvUsd)}
+                      {payrollCycleStats.pctUsed}% de {formatBs(payrollCycleStats.baseBudgetBs)}
                     </span>
                   </div>
                   <div
@@ -1904,7 +2764,7 @@ export default function App() {
               </div>
             </div>
 
-            {/* CARRUSEL / LISTA DE CUENTAS BANCARIAS CON AJUSTE MANUAL RÁPIDO */}
+            {/* CUENTAS BANCARIAS CON AJUSTE MANUAL RÁPIDO */}
             <div
               className="p-5 rounded-3xl border space-y-3"
               style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
@@ -1944,7 +2804,10 @@ export default function App() {
                         </p>
                       </div>
                       {acc.alias && (
-                        <p className="text-[11px] font-semibold mt-0.5" style={{ color: theme.mutedText }}>
+                        <p
+                          className="text-[11px] font-semibold mt-0.5"
+                          style={{ color: theme.mutedText }}
+                        >
                           {acc.alias}
                         </p>
                       )}
@@ -2003,13 +2866,13 @@ export default function App() {
               >
                 <div className="flex items-center justify-between mb-2">
                   <span className="text-xs font-bold" style={{ color: theme.mutedText }}>
-                    Cuotas Cashea Pendientes
+                    Mi Cashea Pendiente
                   </span>
                   <ShoppingBag className="w-4 h-4" style={{ color: theme.accentAlert }} />
                 </div>
                 {renderDualAmount(casheaSummary.pendingTotalUSD, 'md')}
                 <p className="text-[11px] font-bold mt-2" style={{ color: theme.accentPrimary }}>
-                  {casheaSummary.pendingInstallmentsCount} cuotas pendientes →
+                  {casheaSummary.pendingInstallmentsCount} cuotas personales pendientes →
                 </p>
               </div>
             </div>
@@ -2036,7 +2899,7 @@ export default function App() {
                     return (
                       <div
                         key={tx.id}
-                        className="flex items-center justify-between p-3 rounded-2xl"
+                        className="flex items-center justify-between p-3 rounded-2xl gap-2"
                         style={{ backgroundColor: theme.bgMain }}
                       >
                         <div className="min-w-0 pr-2">
@@ -2070,17 +2933,27 @@ export default function App() {
                             {tx.date} • {tx.bankName}
                           </p>
                         </div>
-                        <div className="text-right shrink-0">
-                          <span
-                            className="text-sm font-extrabold block"
-                            style={{ color: isInc ? theme.accentPrimary : theme.textMain }}
+                        <div className="flex items-center gap-2 shrink-0">
+                          <div className="text-right">
+                            <span
+                              className="text-sm font-extrabold block"
+                              style={{ color: isInc ? theme.accentPrimary : theme.textMain }}
+                            >
+                              {isInc ? '+' : '-'}
+                              {formatBs(tx.amountBs || tx.amountUSD * rates.bcvUsd)}
+                            </span>
+                            <span className="text-[11px]" style={{ color: theme.mutedText }}>
+                              {formatUSD(tx.amountUSD)}
+                            </span>
+                          </div>
+                          <button
+                            onClick={() => openEditTxModal(tx)}
+                            className="p-1.5 rounded-lg"
+                            style={{ color: theme.accentPrimary }}
+                            title="Editar movimiento o justificación"
                           >
-                            {isInc ? '+' : '-'}
-                            {formatBs(tx.amountBs || tx.amountUSD * rates.bcvUsd)}
-                          </span>
-                          <span className="text-[11px]" style={{ color: theme.mutedText }}>
-                            {formatUSD(tx.amountUSD)}
-                          </span>
+                            <Edit3 className="w-4 h-4" />
+                          </button>
                         </div>
                       </div>
                     );
@@ -2131,7 +3004,7 @@ export default function App() {
         )}
 
         {/* ==================================================================
-            VISTA 2: HISTORIAL DE ENTRADAS Y SALIDAS
+            VISTA 2: HISTORIAL DE ENTRADAS Y SALIDAS (CON BOTÓN EDITAR)
            ================================================================== */}
         {activeTab === 'movimientos' && (
           <div
@@ -2141,7 +3014,7 @@ export default function App() {
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <h2 className="text-lg font-extrabold">Historial de Entradas y Salidas</h2>
               <button
-                onClick={() => setShowTxModal(true)}
+                onClick={openNewTxModal}
                 className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-white text-xs font-extrabold self-start"
                 style={{ backgroundColor: theme.accentPrimary }}
               >
@@ -2235,7 +3108,7 @@ export default function App() {
                         {tx.category} • {tx.date} • {tx.bankName}
                       </p>
                     </div>
-                    <div className="flex items-center gap-3 shrink-0">
+                    <div className="flex items-center gap-2 shrink-0">
                       <div className="text-right">
                         <span
                           className="text-sm font-extrabold block"
@@ -2249,8 +3122,16 @@ export default function App() {
                         </span>
                       </div>
                       <button
+                        onClick={() => openEditTxModal(tx)}
+                        className="p-2 rounded-xl"
+                        style={{ color: theme.accentPrimary }}
+                        title="Editar movimiento o justificación"
+                      >
+                        <Edit3 className="w-4 h-4" />
+                      </button>
+                      <button
                         onClick={() => handleDeleteTransaction(tx)}
-                        className="p-2"
+                        className="p-2 rounded-xl"
                         style={{ color: theme.accentAlert }}
                         title="Eliminar y revertir saldo en banco"
                       >
@@ -2269,7 +3150,6 @@ export default function App() {
            ================================================================== */}
         {activeTab === 'nomina' && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* Columna 1: Lista de Cuentas Bancarias */}
             <div
               className="p-6 rounded-3xl border space-y-4"
               style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
@@ -2333,7 +3213,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* Columna 2: Configuración de Frecuencia de Pago (Quincenal o Semanal) */}
             <div
               className="p-6 rounded-3xl border space-y-5"
               style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
@@ -2341,7 +3220,7 @@ export default function App() {
               <div>
                 <h2 className="text-lg font-extrabold">Frecuencia de Pago ({userProfile.name})</h2>
                 <p className="text-xs" style={{ color: theme.mutedText }}>
-                  Define si cobras quincenal o semanal para calcular cuánto te queda de tu nómina.
+                  Define si cobras quincenal o semanal y cuánto recibes por período.
                 </p>
               </div>
 
@@ -2378,37 +3257,57 @@ export default function App() {
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold mb-1">
-                    Monto Base por{' '}
-                    {(userProfile.payroll?.frequency || 'quincenal') === 'semanal'
-                      ? 'Semana'
-                      : 'Quincena'}{' '}
-                    (en $ referencial BCV)
-                  </label>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="block text-xs font-bold">
+                      Monto Base por{' '}
+                      {(userProfile.payroll?.frequency || 'quincenal') === 'semanal'
+                        ? 'Semana'
+                        : 'Quincena'}
+                    </label>
+                    <div
+                      className="flex rounded-lg p-0.5 text-[11px] font-bold"
+                      style={{ backgroundColor: theme.bgMain }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSaveCycleBase(cycleInputRaw, 'BS')}
+                        className="px-2 py-0.5 rounded"
+                        style={
+                          cycleCurrency === 'BS'
+                            ? { backgroundColor: theme.accentPrimary, color: '#fff' }
+                            : undefined
+                        }
+                      >
+                        En Bs.
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSaveCycleBase(cycleInputRaw, 'USD')}
+                        className="px-2 py-0.5 rounded"
+                        style={
+                          cycleCurrency === 'USD'
+                            ? { backgroundColor: theme.accentPrimary, color: '#fff' }
+                            : undefined
+                        }
+                      >
+                        En $
+                      </button>
+                    </div>
+                  </div>
+
                   <input
                     type="text"
                     inputMode="decimal"
-                    value={userProfile.payroll?.cycleAmountUSD ?? ''}
-                    onChange={(e) =>
-                      saveUserCloudData({
-                        payroll: {
-                          ...userProfile.payroll,
-                          cycleAmountUSD:
-                            e.target.value === '' ? 0 : parseAmountInput(e.target.value)
-                        }
-                      })
-                    }
-                    placeholder="Ej. 150.00"
-                    className="w-full px-3.5 py-2.5 rounded-xl text-sm font-extrabold border"
+                    value={cycleInputRaw}
+                    onChange={(e) => handleSaveCycleBase(e.target.value, cycleCurrency)}
+                    placeholder={cycleCurrency === 'BS' ? 'Ej. 15000,00' : 'Ej. 150.00'}
+                    className="w-full px-3.5 py-2.5 rounded-xl text-base font-extrabold border"
                     style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
                   />
                   <p className="text-[11px] mt-1" style={{ color: theme.mutedText }}>
-                    Equivalente actual:{' '}
-                    <strong>
-                      {formatBs(
-                        (Number(userProfile.payroll?.cycleAmountUSD) || 0) * rates.bcvUsd
-                      )}
-                    </strong>
+                    Presupuesto activo este ciclo:{' '}
+                    <strong>{formatBs(payrollCycleStats.baseBudgetBs)}</strong> (
+                    {formatUSD(payrollCycleStats.baseBudgetUSD)})
                   </p>
                 </div>
 
@@ -2416,16 +3315,12 @@ export default function App() {
                   className="p-3.5 rounded-2xl text-xs space-y-1 border"
                   style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
                 >
-                  <p className="font-extrabold">¿Cómo funciona en el día a día?</p>
+                  <p className="font-extrabold">¿Cómo se descuenta tu {payrollCycleStats.periodName}?</p>
                   <p style={{ color: theme.mutedText }}>
-                    • Cuando te depositan tu pago, regístralo como <strong>Entrada → Pago de Nómina</strong>.
+                    • Todo gasto marcado con <strong>“Descontar de mi {payrollCycleStats.periodName}”</strong> dentro de las fechas actuales ({payrollCycleStats.windowLabel}) se resta automáticamente de este presupuesto.
                   </p>
                   <p style={{ color: theme.mutedText }}>
-                    • Si entra dinero ajeno a tu sueldo, regístralo como <strong>Entrada Extra / Terceros</strong>: sumará a tu banco, pero no alterará lo que te queda de tu{' '}
-                    {(userProfile.payroll?.frequency || 'quincenal') === 'semanal'
-                      ? 'semana'
-                      : 'quincena'}
-                    .
+                    • Si recibes dinero de terceros, regístralo como <strong>Entrada Extra / Terceros</strong> para que sume a tu banco sin alterar tu nómina.
                   </p>
                 </div>
               </div>
@@ -2434,7 +3329,7 @@ export default function App() {
         )}
 
         {/* ==================================================================
-            VISTA 4: CUOTAS CASHEA
+            VISTA 4: MI CASHEA PERSONAL (FLEXIBLE PARA CUALQUIER NIVEL)
            ================================================================== */}
         {activeTab === 'cashea' && (
           <div
@@ -2443,9 +3338,9 @@ export default function App() {
           >
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
-                <h2 className="text-lg font-extrabold">Mis Cuotas de Cashea</h2>
+                <h2 className="text-lg font-extrabold">Mis Cuotas Personales de Cashea</h2>
                 <p className="text-xs" style={{ color: theme.mutedText }}>
-                  Control de cuotas quincenales sin interés
+                  Compras individuales en cualquier cantidad de cuotas (3, 6, 9, 12...)
                 </p>
               </div>
               <button
@@ -2454,7 +3349,7 @@ export default function App() {
                 style={{ backgroundColor: theme.accentPrimary }}
               >
                 <Plus className="w-4 h-4" />
-                Nueva Compra Cashea
+                Nueva Compra Personal Cashea
               </button>
             </div>
 
@@ -2469,7 +3364,7 @@ export default function App() {
                     <div>
                       <h3 className="font-extrabold text-base">{plan.storeName}</h3>
                       <p className="text-xs" style={{ color: theme.mutedText }}>
-                        {plan.itemDescription} • Total: {formatUSD(plan.totalUSD)}
+                        {plan.itemDescription} • Total: {formatUSD(plan.totalUSD)} ({plan.installmentsCount} cuotas)
                       </p>
                     </div>
                     <button
@@ -2523,6 +3418,11 @@ export default function App() {
                   </div>
                 </div>
               ))}
+              {casheaPlans.length === 0 && (
+                <p className="text-xs py-6" style={{ color: theme.mutedText }}>
+                  No tienes compras personales de Cashea registradas. Si compraste algo en pareja, regístralo en la pestaña <strong>Pareja</strong>.
+                </p>
+              )}
             </div>
           </div>
         )}
@@ -2599,7 +3499,7 @@ export default function App() {
         )}
 
         {/* ==================================================================
-            VISTA 6: PAGOS COMPARTIDOS CON PAREJA (50/50)
+            VISTA 6: PAREJA (RECIBOS 50/50 + CASHEA COMPARTIDO EN TODOS LOS NIVELES)
            ================================================================== */}
         {activeTab === 'compartidos' && (
           <div className="space-y-6">
@@ -2611,7 +3511,7 @@ export default function App() {
                 <Link2 className="w-10 h-10 mx-auto" style={{ color: theme.accentAlert }} />
                 <h2 className="text-lg font-extrabold">Vincula tu Teléfono con el de tu Pareja</h2>
                 <p className="text-xs leading-relaxed" style={{ color: theme.mutedText }}>
-                  Cada uno maneja sus propios bancos y su propia frecuencia (quincenal o semanal) en privado, y sincronizan aquí solo los gastos compartidos 50/50.
+                  Cada uno maneja sus propios bancos y su propia frecuencia (quincenal o semanal) en privado, y sincronizan aquí los gastos compartidos 50/50 y compras conjuntas en Cashea.
                 </p>
                 <div
                   className="p-3 rounded-2xl text-xs font-bold"
@@ -2636,22 +3536,207 @@ export default function App() {
                 >
                   <div>
                     <h2 className="text-lg font-extrabold">
-                      Pagos Compartidos: {userProfile.name} & {userProfile.linkedPartnerName}
+                      Compartidos: {userProfile.name} & {userProfile.linkedPartnerName}
                     </h2>
                     <p className="text-xs" style={{ color: theme.mutedText }}>
-                      Sincronizado en vivo entre ambos teléfonos • División automática 50% / 50%
+                      Sincronizado en vivo • Recibos 50/50 y compras divididas en Cashea
                     </p>
                   </div>
-                  <button
-                    onClick={() => setShowSharedModal(true)}
-                    className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-white text-xs font-extrabold self-start"
-                    style={{ backgroundColor: theme.accentAlert }}
-                  >
-                    <Plus className="w-4 h-4" />
-                    Agregar Pago Compartido
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      onClick={() => setShowSharedCasheaModal(true)}
+                      className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-white text-xs font-extrabold"
+                      style={{ backgroundColor: theme.accentPrimary }}
+                    >
+                      <ShoppingBag className="w-4 h-4" />
+                      + Cashea Compartido
+                    </button>
+                    <button
+                      onClick={() => setShowSharedModal(true)}
+                      className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-white text-xs font-extrabold"
+                      style={{ backgroundColor: theme.accentAlert }}
+                    >
+                      <Plus className="w-4 h-4" />
+                      + Pago 50/50
+                    </button>
+                  </div>
                 </div>
 
+                {/* SECCIÓN CASHEA COMPARTIDO EN PAREJA */}
+                <div
+                  className="p-5 rounded-3xl border space-y-4"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                >
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <h3 className="font-extrabold text-base flex items-center gap-2">
+                        <Users className="w-4 h-4" style={{ color: theme.accentPrimary }} />
+                        Compras Conjuntas en Cashea (Pareja)
+                      </h3>
+                      <p className="text-xs" style={{ color: theme.mutedText }}>
+                        Compatible con cualquier cantidad de cuotas (3, 6, 9, 12...), divididas 50/50 o por cuotas asignadas.
+                      </p>
+                    </div>
+                  </div>
+
+                  {sharedCasheaPlans.length === 0 ? (
+                    <p className="text-xs py-3" style={{ color: theme.mutedText }}>
+                      Aún no tienen compras de Cashea compartidas. Toca <strong>+ Cashea Compartido</strong> cuando compren algo juntos con la cuenta de cualquiera de los dos.
+                    </p>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      {sharedCasheaPlans.map((plan) => (
+                        <div
+                          key={plan.id}
+                          className="p-4 rounded-2xl border space-y-3"
+                          style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+                        >
+                          <div className="flex items-start justify-between">
+                            <div>
+                              <div className="flex items-center gap-2">
+                                <h4 className="font-extrabold text-base">{plan.storeName}</h4>
+                                <span
+                                  className="text-[10px] px-2 py-0.5 rounded-full font-bold text-white"
+                                  style={{ backgroundColor: theme.accentPrimary }}
+                                >
+                                  Cuenta de {plan.accountOwnerName?.split(' ')[0]}
+                                </span>
+                              </div>
+                              <p className="text-xs mt-0.5" style={{ color: theme.mutedText }}>
+                                {plan.itemDescription} • Total: {formatUSD(plan.totalUSD)} ({plan.installmentsCount} cuotas)
+                              </p>
+                            </div>
+                            <button
+                              onClick={() => handleDeleteSharedCasheaPlan(plan.id)}
+                              style={{ color: theme.accentAlert }}
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+
+                          <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                            {plan.installments.map((inst: any) => {
+                              if (plan.splitMode === 'half_each') {
+                                const myHalfUSD = inst.amountUSD / 2;
+                                const myPaid = !!inst.paidBy?.[userProfile.uid];
+                                const partnerPaid = !!inst.paidBy?.[userProfile.linkedPartnerUid];
+                                return (
+                                  <div
+                                    key={inst.number}
+                                    className="p-2.5 rounded-xl border space-y-1.5"
+                                    style={{
+                                      backgroundColor: theme.bgCard,
+                                      borderColor: theme.border
+                                    }}
+                                  >
+                                    <div className="flex items-center justify-between">
+                                      <span className="text-xs font-extrabold">
+                                        Cuota {inst.number}/{plan.installmentsCount} • Vence {inst.dueDate}
+                                      </span>
+                                      <span className="text-xs font-bold">
+                                        Total: {formatUSD(inst.amountUSD)}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center justify-between text-[11px]">
+                                      <span>
+                                        {userProfile.linkedPartnerName?.split(' ')[0]}:{' '}
+                                        <strong>{partnerPaid ? 'Pagó 50% ✓' : 'Pendiente'}</strong>
+                                      </span>
+                                      {myPaid ? (
+                                        <span
+                                          className="px-2.5 py-1 rounded-lg font-bold text-white"
+                                          style={{ backgroundColor: theme.accentPrimary }}
+                                        >
+                                          Tu 50% Pagado ✓
+                                        </span>
+                                      ) : (
+                                        <button
+                                          onClick={() =>
+                                            handlePaySharedCasheaInstallment(plan.id, inst.number)
+                                          }
+                                          className="px-2.5 py-1 rounded-lg font-bold text-white"
+                                          style={{ backgroundColor: theme.accentAlert }}
+                                        >
+                                          Pagar Mi 50% ({formatUSD(myHalfUSD)})
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              }
+
+                              const isMyTurn = inst.assignedUid === userProfile.uid;
+                              return (
+                                <div
+                                  key={inst.number}
+                                  className="flex items-center justify-between p-2.5 rounded-xl border"
+                                  style={{
+                                    backgroundColor: theme.bgCard,
+                                    borderColor: isMyTurn ? theme.accentPrimary : theme.border
+                                  }}
+                                >
+                                  <div>
+                                    <div className="flex items-center gap-1.5">
+                                      <p className="text-xs font-bold">
+                                        Cuota {inst.number}/{plan.installmentsCount}
+                                      </p>
+                                      <span
+                                        className="text-[10px] px-1.5 py-0.5 rounded font-extrabold"
+                                        style={{
+                                          backgroundColor: theme.bgMain,
+                                          color: isMyTurn
+                                            ? theme.accentPrimary
+                                            : theme.mutedText
+                                        }}
+                                      >
+                                        Toca a: {inst.assignedName?.split(' ')[0]}
+                                      </span>
+                                    </div>
+                                    <p className="text-[11px]" style={{ color: theme.mutedText }}>
+                                      Vence: {inst.dueDate} • {formatBs(inst.amountUSD * rates.bcvUsd)}
+                                    </p>
+                                  </div>
+                                  <div className="flex items-center gap-2">
+                                    <span className="text-xs font-extrabold">
+                                      {formatUSD(inst.amountUSD)}
+                                    </span>
+                                    {inst.paid ? (
+                                      <span
+                                        className="px-2.5 py-1 rounded-lg text-[11px] font-bold text-white"
+                                        style={{ backgroundColor: theme.accentPrimary }}
+                                      >
+                                        Pagada ✓
+                                      </span>
+                                    ) : isMyTurn ? (
+                                      <button
+                                        onClick={() =>
+                                          handlePaySharedCasheaInstallment(plan.id, inst.number)
+                                        }
+                                        className="px-3 py-1.5 rounded-lg text-white text-[11px] font-bold"
+                                        style={{ backgroundColor: theme.accentAlert }}
+                                      >
+                                        Pagar
+                                      </button>
+                                    ) : (
+                                      <span
+                                        className="text-[11px] font-bold px-2 py-1"
+                                        style={{ color: theme.mutedText }}
+                                      >
+                                        Pendiente
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* CALENDARIO Y RECIBOS COMPARTIDOS 50/50 */}
                 <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
                   <div
                     className="lg:col-span-2 p-5 rounded-3xl border"
@@ -2704,7 +3789,7 @@ export default function App() {
                     className="p-5 rounded-3xl border space-y-3"
                     style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
                   >
-                    <h3 className="font-extrabold text-base">Mitad y Mitad (50%)</h3>
+                    <h3 className="font-extrabold text-base">Recibos Mitad y Mitad (50%)</h3>
                     {sharedBills.map((bill) => {
                       const halfUSD = bill.totalUSD / 2;
                       const myPaid = !!bill.paidBy?.[userProfile.uid];
@@ -2806,6 +3891,115 @@ export default function App() {
       </nav>
 
       {/* ====================================================================
+          MODAL CAMBIAR CONTRASEÑA Y CORREO DE RECUPERACIÓN
+         ==================================================================== */}
+      {showPasswordModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            className="rounded-3xl max-w-md w-full p-6 shadow-2xl border space-y-4"
+            style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-lg font-extrabold flex items-center gap-2">
+                <Lock className="w-4 h-4" style={{ color: theme.accentPrimary }} />
+                Seguridad y Contraseña
+              </h3>
+              <button
+                onClick={() => setShowPasswordModal(false)}
+                className="p-1.5 rounded-xl"
+                style={{ backgroundColor: theme.bgCard }}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleChangePasswordInsideApp} className="space-y-3.5">
+              <div>
+                <label className="block text-xs font-bold mb-1">Contraseña Actual</label>
+                <input
+                  type="password"
+                  required
+                  value={passwordChangeForm.currentPassword}
+                  onChange={(e) =>
+                    setPasswordChangeForm({
+                      ...passwordChangeForm,
+                      currentPassword: e.target.value
+                    })
+                  }
+                  placeholder="Tu clave actual"
+                  className="w-full px-3.5 py-2.5 rounded-xl text-sm border"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold mb-1">
+                  Nueva Contraseña (mínimo 6 caracteres)
+                </label>
+                <input
+                  type="password"
+                  required
+                  value={passwordChangeForm.newPassword}
+                  onChange={(e) =>
+                    setPasswordChangeForm({ ...passwordChangeForm, newPassword: e.target.value })
+                  }
+                  placeholder="Nueva clave"
+                  className="w-full px-3.5 py-2.5 rounded-xl text-sm border"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold mb-1">Confirmar Nueva Contraseña</label>
+                <input
+                  type="password"
+                  required
+                  value={passwordChangeForm.confirmPassword}
+                  onChange={(e) =>
+                    setPasswordChangeForm({
+                      ...passwordChangeForm,
+                      confirmPassword: e.target.value
+                    })
+                  }
+                  placeholder="Repite la nueva clave"
+                  className="w-full px-3.5 py-2.5 rounded-xl text-sm border"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold mb-1">
+                  Correo de Recuperación (por si algún día la olvidas)
+                </label>
+                <input
+                  type="email"
+                  value={passwordChangeForm.recoveryEmail}
+                  onChange={(e) =>
+                    setPasswordChangeForm({
+                      ...passwordChangeForm,
+                      recoveryEmail: e.target.value
+                    })
+                  }
+                  placeholder="tucorreo@gmail.com"
+                  className="w-full px-3.5 py-2.5 rounded-xl text-sm border"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={passwordChangeSubmitting}
+                className="w-full py-3 rounded-2xl text-white text-sm font-extrabold disabled:opacity-60"
+                style={{ backgroundColor: theme.accentPrimary }}
+              >
+                {passwordChangeSubmitting ? 'Actualizando...' : 'Guardar Nueva Contraseña'}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ====================================================================
           MODAL AGREGAR O CUADRAR SALDO DE BANCO
          ==================================================================== */}
       {showBankModal && (
@@ -2846,7 +4040,7 @@ export default function App() {
 
               <div>
                 <label className="block text-xs font-bold mb-1">
-                  Nombre o Etiqueta Opcional (ej. Principal, Ahorros, Pareja)
+                  Nombre o Etiqueta Opcional (ej. Principal, Ahorros)
                 </label>
                 <input
                   type="text"
@@ -2921,7 +4115,7 @@ export default function App() {
       )}
 
       {/* ====================================================================
-          MODAL REGISTRAR ENTRADA O SALIDA (CON JUSTIFICACIÓN)
+          MODAL REGISTRAR O EDITAR ENTRADA / SALIDA
          ==================================================================== */}
       {showTxModal && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
@@ -2930,9 +4124,14 @@ export default function App() {
             style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
           >
             <div className="flex items-center justify-between mb-4">
-              <h3 className="text-lg font-extrabold">Justificar Entrada o Gasto</h3>
+              <h3 className="text-lg font-extrabold">
+                {editingTx ? 'Editar Movimiento' : 'Justificar Entrada o Gasto'}
+              </h3>
               <button
-                onClick={() => setShowTxModal(false)}
+                onClick={() => {
+                  setShowTxModal(false);
+                  setEditingTx(null);
+                }}
                 className="p-1.5 rounded-xl"
                 style={{ backgroundColor: theme.bgCard }}
               >
@@ -2941,7 +4140,6 @@ export default function App() {
             </div>
 
             <form onSubmit={handleSaveTransaction} className="space-y-4">
-              {/* Tipo: Salida vs Entrada */}
               <div
                 className="grid grid-cols-2 gap-2 p-1 rounded-2xl"
                 style={{ backgroundColor: theme.bgCard }}
@@ -2984,7 +4182,6 @@ export default function App() {
                 </button>
               </div>
 
-              {/* Opciones específicas según Salida o Entrada */}
               {txForm.kind === 'expense' ? (
                 <>
                   <div className="grid grid-cols-3 gap-2">
@@ -3011,7 +4208,6 @@ export default function App() {
                     ))}
                   </div>
 
-                  {/* Interruptor: ¿Se descuenta de tu Quincena/Semana? */}
                   <div
                     className="flex items-center justify-between p-3 rounded-2xl border"
                     style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
@@ -3035,7 +4231,6 @@ export default function App() {
                   </div>
                 </>
               ) : (
-                /* Si es Entrada: ¿Es Pago de Nómina o Entrada Extra/Terceros? */
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
@@ -3054,7 +4249,9 @@ export default function App() {
                     }
                   >
                     <p className="text-xs font-extrabold">Pago de Nómina</p>
-                    <p className="text-[10px] opacity-85">Recarga mi {payrollCycleStats.periodName.toLowerCase()}</p>
+                    <p className="text-[10px] opacity-85">
+                      Recarga mi {payrollCycleStats.periodName.toLowerCase()}
+                    </p>
                   </button>
                   <button
                     type="button"
@@ -3173,7 +4370,6 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Justificación */}
               <div>
                 <label className="block text-xs font-bold mb-1">
                   {txForm.kind === 'income'
@@ -3195,7 +4391,6 @@ export default function App() {
                 />
               </div>
 
-              {/* Selector de Banco + Fecha */}
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-[11px] font-bold mb-1">Cuenta Bancaria</label>
@@ -3207,8 +4402,7 @@ export default function App() {
                   >
                     {bankAccounts.map((b) => (
                       <option key={b.id} value={b.id}>
-                        {b.bankName.replace(/^\d+\s-\s/, '')}{' '}
-                        {b.alias ? `(${b.alias})` : ''}
+                        {b.bankName.replace(/^\d+\s-\s/, '')} {b.alias ? `(${b.alias})` : ''}
                       </option>
                     ))}
                   </select>
@@ -3230,7 +4424,319 @@ export default function App() {
                 className="w-full py-3 rounded-2xl text-white text-sm font-extrabold"
                 style={{ backgroundColor: theme.accentPrimary }}
               >
-                Guardar y Actualizar Saldo
+                {editingTx ? 'Guardar Cambios' : 'Guardar y Actualizar Saldo'}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ====================================================================
+          MODAL CASHEA PERSONAL
+         ==================================================================== */}
+      {showCasheaModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            className="rounded-3xl max-w-md w-full p-6 shadow-2xl border"
+            style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+          >
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-lg font-extrabold">Nueva Compra Personal Cashea</h3>
+              <button
+                onClick={() => setShowCasheaModal(false)}
+                className="p-1.5 rounded-xl"
+                style={{ backgroundColor: theme.bgCard }}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleCreateCasheaPlan} className="space-y-4">
+              <input
+                type="text"
+                required
+                value={casheaForm.storeName}
+                onChange={(e) => setCasheaForm({ ...casheaForm, storeName: e.target.value })}
+                placeholder="Tienda / Comercio"
+                className="w-full px-3.5 py-2.5 rounded-xl text-sm border"
+                style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+              />
+              <div className="grid grid-cols-2 gap-3">
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  required
+                  value={casheaForm.totalRaw}
+                  onChange={(e) => setCasheaForm({ ...casheaForm, totalRaw: e.target.value })}
+                  placeholder="Total ($)"
+                  className="w-full px-3.5 py-2.5 rounded-xl text-sm font-bold border"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                />
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  required
+                  value={casheaForm.initialRaw}
+                  onChange={(e) => setCasheaForm({ ...casheaForm, initialRaw: e.target.value })}
+                  placeholder="Inicial ($)"
+                  className="w-full px-3.5 py-2.5 rounded-xl text-sm font-bold border"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <select
+                  value={casheaForm.installmentsCount}
+                  onChange={(e) =>
+                    setCasheaForm({ ...casheaForm, installmentsCount: Number(e.target.value) })
+                  }
+                  className="w-full px-3 py-2.5 rounded-xl text-xs font-bold border"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                >
+                  <option value={3}>3 Cuotas</option>
+                  <option value={6}>6 Cuotas</option>
+                  <option value={9}>9 Cuotas</option>
+                  <option value={12}>12 Cuotas</option>
+                  <option value={0}>Otro número de cuotas</option>
+                </select>
+                <input
+                  type="date"
+                  value={casheaForm.firstDueDate}
+                  onChange={(e) => setCasheaForm({ ...casheaForm, firstDueDate: e.target.value })}
+                  className="w-full px-3 py-2.5 rounded-xl text-xs font-bold border"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                />
+              </div>
+              {casheaForm.installmentsCount === 0 && (
+                <input
+                  type="number"
+                  min={1}
+                  max={36}
+                  required
+                  value={casheaForm.customCountRaw}
+                  onChange={(e) =>
+                    setCasheaForm({ ...casheaForm, customCountRaw: e.target.value })
+                  }
+                  placeholder="Cantidad exacta de cuotas (ej. 4, 8...)"
+                  className="w-full px-3.5 py-2.5 rounded-xl text-sm font-bold border"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                />
+              )}
+              <button
+                type="submit"
+                className="w-full py-3 rounded-2xl text-white text-sm font-extrabold"
+                style={{ backgroundColor: theme.accentPrimary }}
+              >
+                Generar Cuotas
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ====================================================================
+          MODAL CASHEA COMPARTIDO EN PAREJA
+         ==================================================================== */}
+      {showSharedCasheaModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            className="rounded-3xl max-w-md w-full p-6 shadow-2xl border max-h-[92vh] overflow-y-auto"
+            style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+          >
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-lg font-extrabold">Nuevo Cashea Compartido en Pareja</h3>
+              <button
+                onClick={() => setShowSharedCasheaModal(false)}
+                className="p-1.5 rounded-xl"
+                style={{ backgroundColor: theme.bgCard }}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateSharedCasheaPlan} className="space-y-4">
+              <div>
+                <label className="block text-xs font-bold mb-1">¿Con cuál cuenta Cashea compraron?</label>
+                <div
+                  className="grid grid-cols-2 gap-2 p-1 rounded-2xl"
+                  style={{ backgroundColor: theme.bgCard }}
+                >
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSharedCasheaForm({ ...sharedCasheaForm, accountOwner: 'me' })
+                    }
+                    className="py-2 rounded-xl text-xs font-extrabold"
+                    style={
+                      sharedCasheaForm.accountOwner === 'me'
+                        ? { backgroundColor: theme.accentPrimary, color: '#fff' }
+                        : undefined
+                    }
+                  >
+                    Cuenta de {userProfile.name?.split(' ')[0]}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSharedCasheaForm({ ...sharedCasheaForm, accountOwner: 'partner' })
+                    }
+                    className="py-2 rounded-xl text-xs font-extrabold"
+                    style={
+                      sharedCasheaForm.accountOwner === 'partner'
+                        ? { backgroundColor: theme.accentPrimary, color: '#fff' }
+                        : undefined
+                    }
+                  >
+                    Cuenta de {userProfile.linkedPartnerName?.split(' ')[0]}
+                  </button>
+                </div>
+              </div>
+
+              <input
+                type="text"
+                required
+                value={sharedCasheaForm.storeName}
+                onChange={(e) =>
+                  setSharedCasheaForm({ ...sharedCasheaForm, storeName: e.target.value })
+                }
+                placeholder="Tienda / Comercio (ej. Multimax, Damasco...)"
+                className="w-full px-3.5 py-2.5 rounded-xl text-sm border"
+                style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+              />
+
+              <input
+                type="text"
+                value={sharedCasheaForm.itemDescription}
+                onChange={(e) =>
+                  setSharedCasheaForm({ ...sharedCasheaForm, itemDescription: e.target.value })
+                }
+                placeholder="¿Qué compraron? (opcional)"
+                className="w-full px-3.5 py-2.5 rounded-xl text-sm border"
+                style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+              />
+
+              <div className="grid grid-cols-2 gap-3">
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  required
+                  value={sharedCasheaForm.totalRaw}
+                  onChange={(e) =>
+                    setSharedCasheaForm({ ...sharedCasheaForm, totalRaw: e.target.value })
+                  }
+                  placeholder="Total Compra ($)"
+                  className="w-full px-3.5 py-2.5 rounded-xl text-sm font-bold border"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                />
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  required
+                  value={sharedCasheaForm.initialRaw}
+                  onChange={(e) =>
+                    setSharedCasheaForm({ ...sharedCasheaForm, initialRaw: e.target.value })
+                  }
+                  placeholder="Inicial Pagada ($)"
+                  className="w-full px-3.5 py-2.5 rounded-xl text-sm font-bold border"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold mb-1">Cantidad de Cuotas</label>
+                  <select
+                    value={sharedCasheaForm.installmentsCount}
+                    onChange={(e) =>
+                      setSharedCasheaForm({
+                        ...sharedCasheaForm,
+                        installmentsCount: Number(e.target.value)
+                      })
+                    }
+                    className="w-full px-3 py-2.5 rounded-xl text-xs font-bold border"
+                    style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                  >
+                    <option value={3}>3 Cuotas</option>
+                    <option value={6}>6 Cuotas</option>
+                    <option value={9}>9 Cuotas</option>
+                    <option value={12}>12 Cuotas</option>
+                    <option value={0}>Otro número de cuotas</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold mb-1">1ra Cuota Vence</label>
+                  <input
+                    type="date"
+                    value={sharedCasheaForm.firstDueDate}
+                    onChange={(e) =>
+                      setSharedCasheaForm({ ...sharedCasheaForm, firstDueDate: e.target.value })
+                    }
+                    className="w-full px-3 py-2.5 rounded-xl text-xs font-bold border"
+                    style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                  />
+                </div>
+              </div>
+
+              {sharedCasheaForm.installmentsCount === 0 && (
+                <input
+                  type="number"
+                  min={1}
+                  max={36}
+                  required
+                  value={sharedCasheaForm.customCountRaw}
+                  onChange={(e) =>
+                    setSharedCasheaForm({ ...sharedCasheaForm, customCountRaw: e.target.value })
+                  }
+                  placeholder="Cantidad exacta de cuotas (ej. 4, 8...)"
+                  className="w-full px-3.5 py-2.5 rounded-xl text-sm font-bold border"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                />
+              )}
+
+              <div>
+                <label className="block text-xs font-bold mb-1.5">¿Cómo se dividen las cuotas?</label>
+                <div className="space-y-2">
+                  {[
+                    {
+                      id: 'alternate',
+                      title: 'Cuotas alternas (1 tú, 1 pareja)',
+                      desc: 'Ideal en 6 cuotas: 3 cuotas completas cada uno intercaladas'
+                    },
+                    {
+                      id: 'blocks',
+                      title: 'Por bloques (Primera mitad tú, segunda mitad pareja)',
+                      desc: 'Ej. Cuotas 1-3 tú y cuotas 4-6 tu pareja'
+                    },
+                    {
+                      id: 'half_each',
+                      title: '50% y 50% en cada cuota',
+                      desc: 'Ambos pagan la mitad de cada cuota quincenal'
+                    }
+                  ].map((mode) => (
+                    <button
+                      key={mode.id}
+                      type="button"
+                      onClick={() =>
+                        setSharedCasheaForm({ ...sharedCasheaForm, splitMode: mode.id as any })
+                      }
+                      className="w-full p-2.5 rounded-xl text-left border transition"
+                      style={
+                        sharedCasheaForm.splitMode === mode.id
+                          ? { backgroundColor: theme.accentPrimary, color: '#fff' }
+                          : { backgroundColor: theme.bgCard, borderColor: theme.border }
+                      }
+                    >
+                      <p className="text-xs font-extrabold">{mode.title}</p>
+                      <p className="text-[10px] opacity-85">{mode.desc}</p>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                className="w-full py-3 rounded-2xl text-white text-sm font-extrabold"
+                style={{ backgroundColor: theme.accentPrimary }}
+              >
+                Crear y Sincronizar con {userProfile.linkedPartnerName}
               </button>
             </form>
           </div>
@@ -3370,87 +4876,6 @@ export default function App() {
         </div>
       )}
 
-      {/* MODAL CASHEA */}
-      {showCasheaModal && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div
-            className="rounded-3xl max-w-md w-full p-6 shadow-2xl border"
-            style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
-          >
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="text-lg font-extrabold">Nueva Compra Cashea</h3>
-              <button
-                onClick={() => setShowCasheaModal(false)}
-                className="p-1.5 rounded-xl"
-                style={{ backgroundColor: theme.bgCard }}
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <form onSubmit={handleCreateCasheaPlan} className="space-y-4">
-              <input
-                type="text"
-                required
-                value={casheaForm.storeName}
-                onChange={(e) => setCasheaForm({ ...casheaForm, storeName: e.target.value })}
-                placeholder="Tienda / Comercio"
-                className="w-full px-3.5 py-2.5 rounded-xl text-sm border"
-                style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
-              />
-              <div className="grid grid-cols-2 gap-3">
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  required
-                  value={casheaForm.totalRaw}
-                  onChange={(e) => setCasheaForm({ ...casheaForm, totalRaw: e.target.value })}
-                  placeholder="Total ($)"
-                  className="w-full px-3.5 py-2.5 rounded-xl text-sm font-bold border"
-                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
-                />
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  required
-                  value={casheaForm.initialRaw}
-                  onChange={(e) => setCasheaForm({ ...casheaForm, initialRaw: e.target.value })}
-                  placeholder="Inicial ($)"
-                  className="w-full px-3.5 py-2.5 rounded-xl text-sm font-bold border"
-                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <select
-                  value={casheaForm.installmentsCount}
-                  onChange={(e) =>
-                    setCasheaForm({ ...casheaForm, installmentsCount: Number(e.target.value) })
-                  }
-                  className="w-full px-3 py-2.5 rounded-xl text-xs font-bold border"
-                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
-                >
-                  <option value={3}>3 Cuotas</option>
-                  <option value={6}>6 Cuotas</option>
-                </select>
-                <input
-                  type="date"
-                  value={casheaForm.firstDueDate}
-                  onChange={(e) => setCasheaForm({ ...casheaForm, firstDueDate: e.target.value })}
-                  className="w-full px-3 py-2.5 rounded-xl text-xs font-bold border"
-                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
-                />
-              </div>
-              <button
-                type="submit"
-                className="w-full py-3 rounded-2xl text-white text-sm font-extrabold"
-                style={{ backgroundColor: theme.accentPrimary }}
-              >
-                Generar Cuotas
-              </button>
-            </form>
-          </div>
-        </div>
-      )}
-
       {/* MODAL PROGRAMAR PAGO */}
       {showPayModal && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
@@ -3494,7 +4919,7 @@ export default function App() {
                   required
                   value={payForm.dueDate}
                   onChange={(e) => setPayForm({ ...payForm, dueDate: e.target.value })}
-                  className="w-full px-3 py-2.5 rounded-xl text-xs font-bold border"
+                  className="w-full px-3.5 py-2.5 rounded-xl text-xs font-bold border"
                   style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
                 />
               </div>
@@ -3553,7 +4978,7 @@ export default function App() {
                   required
                   value={sharedForm.dueDate}
                   onChange={(e) => setSharedForm({ ...sharedForm, dueDate: e.target.value })}
-                  className="w-full px-3 py-2.5 rounded-xl text-xs font-bold border"
+                  className="w-full px-3.5 py-2.5 rounded-xl text-xs font-bold border"
                   style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
                 />
               </div>
