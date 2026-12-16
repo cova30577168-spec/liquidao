@@ -1,18 +1,21 @@
 {
-  "name": "Liquidao - Finanzas en Pareja VE",
   "short_name": "Liquidao",
-  "description": "Llegó el pago, pagué todo y ya estoy pidiendo fiado. Control de gastos en $ y Bs.",
-  "start_url": "/",
-  "display": "standalone",
-  "background_color": "#F7F9F7",
-  "theme_color": "#529471",
-  "orientation": "portrait",
+  "name": "Liquidao - Gastos Compartidos",
   "icons": [
     {
-      "src": "/icon-liquidao.jpg",
-      "sizes": "512x512",
+      "src": "/icon-liquidao.jpg.jpeg",
       "type": "image/jpeg",
-      "purpose": "any maskable"
+      "sizes": "192x192"
+    },
+    {
+      "src": "/icon-liquidao.jpg.jpeg",
+      "type": "image/jpeg",
+      "sizes": "512x512"
     }
-  ]
+  ],
+  "start_url": "/",
+  "background_color": "#F7F9F7",
+  "theme_color": "#529471",
+  "display": "standalone",
+  "orientation": "portrait"
 }
