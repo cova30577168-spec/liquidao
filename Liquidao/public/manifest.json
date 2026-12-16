@@ -1,21 +1,16 @@
 {
   "short_name": "Liquidao",
-  "name": "Liquidao - Gastos Compartidos",
+  "name": "Liquidao VE - Finanzas Personales",
   "icons": [
     {
       "src": "/icon-liquidao.jpg.jpeg",
       "type": "image/jpeg",
-      "sizes": "192x192"
-    },
-    {
-      "src": "/icon-liquidao.jpg.jpeg",
-      "type": "image/jpeg",
-      "sizes": "512x512"
+      "sizes": "512x512",
+      "purpose": "any maskable"
     }
   ],
   "start_url": "/",
   "background_color": "#F7F9F7",
   "theme_color": "#529471",
-  "display": "standalone",
-  "orientation": "portrait"
+  "display": "standalone"
 }
