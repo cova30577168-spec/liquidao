@@ -617,4 +617,2375 @@ export default function App() {
       const okType =
         filterType === 'todos' ||
         (filterType === 'ingreso' && t.kind === 'income') ||
-        (t.kind === 'expense' && t.
+        (t.kind === 'expense' && t.expenseType === filterType);
+      const okBank = filterBank === 'todos' || t.bankName === filterBank;
+      const okQuery =
+        !searchQuery.trim() ||
+        t.description.toLowerCase().includes(searchQuery.toLowerCase()) ||
+        t.category.toLowerCase().includes(searchQuery.toLowerCase());
+      return okType && okBank && okQuery;
+    });
+  }, [monthTransactions, filterType, filterBank, searchQuery]);
+
+  const summary = useMemo(() => {
+    let monthIncomeUSD = 0;
+    let fixedUSD = 0;
+    let variableUSD = 0;
+    let unexpectedUSD = 0;
+    let casheaPaidUSD = 0;
+
+    monthTransactions.forEach((t) => {
+      if (t.kind === 'income') monthIncomeUSD += t.amountUSD;
+      else if (t.expenseType === 'fijo') fixedUSD += t.amountUSD;
+      else if (t.expenseType === 'imprevisto') unexpectedUSD += t.amountUSD;
+      else if (t.expenseType === 'cashea') casheaPaidUSD += t.amountUSD;
+      else variableUSD += t.amountUSD;
+    });
+
+    let allIn = 0;
+    let allOut = 0;
+    transactions.forEach((t) => {
+      if (t.kind === 'income') allIn += t.amountUSD;
+      else allOut += t.amountUSD;
+    });
+
+    const balanceUSD = (Number(userProfile?.payroll?.initialBalanceUSD) || 0) + allIn - allOut;
+    const totalExpensesUSD = fixedUSD + variableUSD + unexpectedUSD + casheaPaidUSD;
+
+    return {
+      balanceUSD,
+      balanceBs: balanceUSD * rates.bcvUsd,
+      monthIncomeUSD,
+      totalExpensesUSD,
+      fixedUSD,
+      variableUSD,
+      unexpectedUSD,
+      casheaPaidUSD
+    };
+  }, [monthTransactions, transactions, userProfile?.payroll, rates.bcvUsd]);
+
+  const chartData = useMemo(
+    () =>
+      [
+        { name: 'Fijos', value: summary.fixedUSD, color: theme.accentPrimary },
+        { name: 'Diarios', value: summary.variableUSD, color: '#3b82f6' },
+        { name: 'Imprevistos', value: summary.unexpectedUSD, color: theme.accentAlert },
+        { name: 'Cashea', value: summary.casheaPaidUSD, color: '#eab308' }
+      ].filter((d) => d.value > 0),
+    [summary, theme]
+  );
+
+  const casheaSummary = useMemo(() => {
+    let pendingTotalUSD = 0;
+    let pendingInstallmentsCount = 0;
+    casheaPlans.forEach((plan) => {
+      plan.installments.forEach((inst: any) => {
+        if (!inst.paid) {
+          pendingTotalUSD += inst.amountUSD;
+          pendingInstallmentsCount += 1;
+        }
+      });
+    });
+    return { pendingTotalUSD, pendingInstallmentsCount };
+  }, [casheaPlans]);
+
+  // Notificaciones de próximos 3 días
+  const upcomingNotifications = useMemo(() => {
+    if (!userProfile) return [];
+    const todayStr = new Date().toISOString().split('T')[0];
+    const limitStr = addDaysToDate(todayStr, 3);
+    const alerts: any[] = [];
+
+    scheduledPayments
+      .filter((p) => p.status !== 'pagado' && p.dueDate <= limitStr)
+      .forEach((p) => {
+        alerts.push({
+          id: `pay_${p.id}`,
+          title: p.title,
+          amountUSD: p.amountUSD,
+          dueDate: p.dueDate,
+          label: p.dueDate < todayStr ? `Vencido (${p.dueDate})` : `Vence: ${p.dueDate}`
+        });
+      });
+
+    casheaPlans.forEach((plan) => {
+      plan.installments.forEach((inst: any) => {
+        if (!inst.paid && inst.dueDate <= limitStr) {
+          alerts.push({
+            id: `csh_${plan.id}_${inst.number}`,
+            title: `Cashea ${plan.storeName} (Cuota ${inst.number})`,
+            amountUSD: inst.amountUSD,
+            dueDate: inst.dueDate,
+            label: `Vence: ${inst.dueDate}`
+          });
+        }
+      });
+    });
+
+    sharedBills
+      .filter((b) => !b.paidBy?.[userProfile.uid] && b.dueDate <= limitStr)
+      .forEach((b) => {
+        alerts.push({
+          id: `sh_${b.id}`,
+          title: `Compartido: ${b.title} (Tu 50%)`,
+          amountUSD: b.totalUSD / 2,
+          dueDate: b.dueDate,
+          label: `Vence: ${b.dueDate}`
+        });
+      });
+
+    return alerts.sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+  }, [scheduledPayments, casheaPlans, sharedBills, userProfile]);
+
+  // ============================================================================
+  // FORMULARIOS DE MOVIMIENTOS, CASHEA, PAGOS Y PAREJA
+  // ============================================================================
+  const [txForm, setTxForm] = useState({
+    kind: 'expense',
+    expenseType: 'fijo',
+    category: 'Alquiler / Condominio',
+    description: '',
+    inputCurrency: 'USD',
+    rawAmount: '',
+    rateChoice: 'bcvUsd',
+    customRateRaw: '',
+    date: new Date().toISOString().split('T')[0],
+    bankName: '0134 - Banesco Banco Universal',
+    paymentMethod: 'Pago Móvil'
+  });
+
+  useEffect(() => {
+    if (userProfile?.payroll?.bankName) {
+      setTxForm((p) => ({ ...p, bankName: userProfile.payroll.bankName }));
+    }
+  }, [userProfile?.payroll?.bankName]);
+
+  const activeCalcRate = useMemo(() => {
+    if (txForm.rateChoice === 'custom') {
+      const c = parseAmountInput(txForm.customRateRaw);
+      return c > 0 ? c : rates.bcvUsd;
+    }
+    return (rates as any)[txForm.rateChoice] || rates.bcvUsd;
+  }, [txForm.rateChoice, txForm.customRateRaw, rates]);
+
+  const txCalculated = useMemo(() => {
+    const typed = parseAmountInput(txForm.rawAmount);
+    return txForm.inputCurrency === 'USD'
+      ? { usd: typed, bs: typed * activeCalcRate }
+      : { usd: activeCalcRate > 0 ? typed / activeCalcRate : 0, bs: typed };
+  }, [txForm.rawAmount, txForm.inputCurrency, activeCalcRate]);
+
+  const handleSaveTransaction = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!txForm.description.trim() || txCalculated.usd <= 0) {
+      notify('Ingresa concepto y monto válido', 'error');
+      return;
+    }
+    const rateNames: Record<string, string> = {
+      bcvUsd: 'BCV $',
+      bcvEur: 'BCV €',
+      usdt: 'USDT',
+      custom: 'Tasa Comercio'
+    };
+
+    const newTx = {
+      id: `tx_${Date.now()}`,
+      kind: txForm.kind,
+      expenseType: txForm.kind === 'income' ? 'ingreso' : txForm.expenseType,
+      category: txForm.kind === 'income' ? 'Abono de Nómina' : txForm.category,
+      description: txForm.description.trim(),
+      amountUSD: Number(txCalculated.usd.toFixed(2)),
+      amountBs: Number(txCalculated.bs.toFixed(2)),
+      rateUsed: activeCalcRate,
+      rateLabel: rateNames[txForm.rateChoice],
+      date: txForm.date,
+      bankName: txForm.bankName,
+      paymentMethod: txForm.paymentMethod
+    };
+
+    await saveUserCloudData({ transactions: [newTx, ...transactions] });
+    setShowTxModal(false);
+    setTxForm((prev) => ({ ...prev, description: '', rawAmount: '' }));
+    notify(`Movimiento guardado: ${formatUSD(newTx.amountUSD)}`);
+  };
+
+  // --- Cashea ---
+  const [casheaForm, setCasheaForm] = useState({
+    storeName: '',
+    itemDescription: '',
+    totalRaw: '',
+    initialRaw: '',
+    installmentsCount: 3,
+    firstDueDate: addDaysToDate(new Date().toISOString().split('T')[0], 14)
+  });
+
+  const handleCreateCasheaPlan = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const totalUSD = parseAmountInput(casheaForm.totalRaw);
+    const initialPaidUSD = parseAmountInput(casheaForm.initialRaw);
+    if (!casheaForm.storeName.trim() || totalUSD <= 0) return;
+
+    const financedUSD = Math.max(0, totalUSD - initialPaidUSD);
+    const count = Number(casheaForm.installmentsCount);
+    const eachQuotaUSD = Number((financedUSD / count).toFixed(2));
+
+    const installments = Array.from({ length: count }, (_, idx) => ({
+      number: idx + 1,
+      amountUSD: eachQuotaUSD,
+      dueDate: addDaysToDate(casheaForm.firstDueDate, idx * 14),
+      paid: false
+    }));
+
+    const newPlan = {
+      id: `csh_${Date.now()}`,
+      storeName: casheaForm.storeName.trim(),
+      itemDescription: casheaForm.itemDescription.trim() || 'Compra Cashea',
+      totalUSD,
+      initialPaidUSD,
+      financedUSD,
+      installmentsCount: count,
+      installments
+    };
+
+    await saveUserCloudData({ casheaPlans: [newPlan, ...casheaPlans] });
+    setShowCasheaModal(false);
+    setCasheaForm({
+      storeName: '',
+      itemDescription: '',
+      totalRaw: '',
+      initialRaw: '',
+      installmentsCount: 3,
+      firstDueDate: addDaysToDate(new Date().toISOString().split('T')[0], 14)
+    });
+    notify(`Plan Cashea de ${count} cuotas guardado`);
+  };
+
+  const handlePayCasheaInstallment = async (planId: string, quotaNumber: number) => {
+    const plan = casheaPlans.find((p) => p.id === planId);
+    if (!plan) return;
+    const quota = plan.installments.find((i: any) => i.number === quotaNumber);
+    if (!quota || quota.paid) return;
+
+    const today = new Date().toISOString().split('T')[0];
+    const tx = {
+      id: `tx_${Date.now()}`,
+      kind: 'expense',
+      expenseType: 'cashea',
+      category: 'Cuotas Cashea',
+      description: `Cuota ${quota.number}/${plan.installmentsCount} Cashea - ${plan.storeName}`,
+      amountUSD: quota.amountUSD,
+      amountBs: Number((quota.amountUSD * rates.bcvUsd).toFixed(2)),
+      rateUsed: rates.bcvUsd,
+      rateLabel: 'BCV $',
+      date: today,
+      bankName: userProfile?.payroll?.bankName || '0134 - Banesco Banco Universal',
+      paymentMethod: 'Pago Móvil'
+    };
+
+    const updatedPlans = casheaPlans.map((p) =>
+      p.id === planId
+        ? {
+            ...p,
+            installments: p.installments.map((inst: any) =>
+              inst.number === quotaNumber ? { ...inst, paid: true, paidDate: today } : inst
+            )
+          }
+        : p
+    );
+
+    await saveUserCloudData({
+      casheaPlans: updatedPlans,
+      transactions: [tx, ...transactions]
+    });
+    notify(`Cuota ${quotaNumber} pagada (${formatUSD(quota.amountUSD)})`);
+  };
+
+  // --- Pagos Programados ---
+  const [payForm, setPayForm] = useState({
+    title: '',
+    rawAmount: '',
+    dueDate: new Date().toISOString().split('T')[0],
+    expenseType: 'fijo',
+    bankName: '0134 - Banesco Banco Universal',
+    paymentMethod: 'Pago Móvil'
+  });
+
+  const handleCreateScheduledPayment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const amountUSD = parseAmountInput(payForm.rawAmount);
+    if (!payForm.title.trim() || amountUSD <= 0) return;
+
+    const newPay = {
+      id: `pay_${Date.now()}`,
+      title: payForm.title.trim(),
+      amountUSD,
+      dueDate: payForm.dueDate,
+      expenseType: payForm.expenseType,
+      status: 'pendiente',
+      bankName: payForm.bankName,
+      paymentMethod: payForm.paymentMethod
+    };
+
+    await saveUserCloudData({ scheduledPayments: [...scheduledPayments, newPay] });
+    setShowPayModal(false);
+    setPayForm((p) => ({ ...p, title: '', rawAmount: '' }));
+    notify('Pago programado guardado');
+  };
+
+  const handleTogglePersonalPayment = async (pay: any) => {
+    const isNowPaid = pay.status !== 'pagado';
+    const today = new Date().toISOString().split('T')[0];
+
+    const updatedPays = scheduledPayments.map((p) =>
+      p.id === pay.id ? { ...p, status: isNowPaid ? 'pagado' : 'pendiente' } : p
+    );
+
+    const updatedTxs = isNowPaid
+      ? [
+          {
+            id: `tx_${Date.now()}`,
+            kind: 'expense',
+            expenseType: pay.expenseType,
+            category: 'Pago Programado',
+            description: `Pago: ${pay.title}`,
+            amountUSD: pay.amountUSD,
+            amountBs: Number((pay.amountUSD * rates.bcvUsd).toFixed(2)),
+            rateUsed: rates.bcvUsd,
+            rateLabel: 'BCV $',
+            date: today,
+            bankName: pay.bankName,
+            paymentMethod: pay.paymentMethod
+          },
+          ...transactions
+        ]
+      : transactions;
+
+    await saveUserCloudData({ scheduledPayments: updatedPays, transactions: updatedTxs });
+    notify(isNowPaid ? 'Pago marcado como realizado' : 'Marcado como pendiente');
+  };
+
+  // --- Vinculación de Pareja en la Nube y Pagos Compartidos 50/50 ---
+  const [partnerCodeInput, setPartnerCodeInput] = useState('');
+  const [sharedCalendarMonth, setSharedCalendarMonth] = useState(() =>
+    new Date().toISOString().slice(0, 7)
+  );
+  const [sharedForm, setSharedForm] = useState({
+    title: '',
+    rawTotalUSD: '',
+    dueDate: new Date().toISOString().split('T')[0]
+  });
+
+  const handleLinkPartnerByCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const code = partnerCodeInput.trim().toUpperCase();
+    if (!code || !userProfile) return;
+    if (code === userProfile.partnerCode) {
+      notify('No puedes vincularte con tu propio código.', 'error');
+      return;
+    }
+
+    try {
+      const q = query(collection(db, 'users'), where('partnerCode', '==', code));
+      const snap = await getDocs(q);
+      if (snap.empty) {
+        notify('Código no encontrado. Verifica con tu pareja.', 'error');
+        return;
+      }
+
+      const partnerDoc = snap.docs[0];
+      const partnerData = partnerDoc.data();
+
+      await updateDoc(doc(db, 'users', userProfile.uid), {
+        linkedPartnerUid: partnerDoc.id,
+        linkedPartnerName: partnerData.name
+      });
+
+      await updateDoc(doc(db, 'users', partnerDoc.id), {
+        linkedPartnerUid: userProfile.uid,
+        linkedPartnerName: userProfile.name
+      });
+
+      setPartnerCodeInput('');
+      setShowPartnerLinkModal(false);
+      notify(`¡Vinculado mutuamente con ${partnerData.name}!`);
+    } catch (err) {
+      console.error(err);
+      notify('Error vinculando pareja. Verifica las reglas de Firestore.', 'error');
+    }
+  };
+
+  const handleAddSharedBill = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pairKey || !userProfile) return;
+    const totalUSD = parseAmountInput(sharedForm.rawTotalUSD);
+    if (!sharedForm.title.trim() || totalUSD <= 0) return;
+
+    const newShared = {
+      id: `sh_${Date.now()}`,
+      createdBy: userProfile.uid,
+      title: sharedForm.title.trim(),
+      totalUSD,
+      dueDate: sharedForm.dueDate,
+      paidBy: {
+        [userProfile.uid]: false,
+        [userProfile.linkedPartnerUid]: false
+      }
+    };
+
+    await setDoc(
+      doc(db, 'sharedPairs', pairKey),
+      { bills: [...sharedBills, newShared] },
+      { merge: true }
+    );
+
+    setShowSharedModal(false);
+    setSharedForm({
+      title: '',
+      rawTotalUSD: '',
+      dueDate: new Date().toISOString().split('T')[0]
+    });
+    notify('Pago compartido sincronizado con tu pareja (50/50)');
+  };
+
+  const handleToggleMyHalfShared = async (bill: any) => {
+    if (!pairKey || !userProfile) return;
+    const alreadyPaid = !!bill.paidBy?.[userProfile.uid];
+    const nowPaid = !alreadyPaid;
+    const halfUSD = Number((bill.totalUSD / 2).toFixed(2));
+    const today = new Date().toISOString().split('T')[0];
+
+    const updatedBills = sharedBills.map((b) =>
+      b.id === bill.id
+        ? { ...b, paidBy: { ...b.paidBy, [userProfile.uid]: nowPaid } }
+        : b
+    );
+
+    await setDoc(doc(db, 'sharedPairs', pairKey), { bills: updatedBills }, { merge: true });
+
+    if (nowPaid) {
+      const tx = {
+        id: `tx_${Date.now()}`,
+        kind: 'expense',
+        expenseType: 'fijo',
+        category: 'Pago Compartido',
+        description: `Mi 50% Compartido: ${bill.title}`,
+        amountUSD: halfUSD,
+        amountBs: Number((halfUSD * rates.bcvUsd).toFixed(2)),
+        rateUsed: rates.bcvUsd,
+        rateLabel: 'BCV $',
+        date: today,
+        bankName: userProfile.payroll?.bankName || '0134 - Banesco Banco Universal',
+        paymentMethod: 'Pago Compartido Pareja'
+      };
+      await saveUserCloudData({ transactions: [tx, ...transactions] });
+    }
+
+    notify(nowPaid ? `Tu mitad (${formatUSD(halfUSD)}) pagada` : 'Marcado como pendiente');
+  };
+
+  const handleDeleteSharedBill = async (billId: string) => {
+    if (!pairKey) return;
+    await setDoc(
+      doc(db, 'sharedPairs', pairKey),
+      { bills: sharedBills.filter((b) => b.id !== billId) },
+      { merge: true }
+    );
+  };
+
+  const sharedCalendarDays = useMemo(() => {
+    const [year, month] = sharedCalendarMonth.split('-').map(Number);
+    const firstDay = new Date(year, month - 1, 1).getDay();
+    const daysInMonth = new Date(year, month, 0).getDate();
+    const cells: any[] = [];
+    for (let i = 0; i < firstDay; i++) cells.push(null);
+    for (let d = 1; d <= daysInMonth; d++) {
+      const dateStr = `${sharedCalendarMonth}-${String(d).padStart(2, '0')}`;
+      cells.push({
+        day: d,
+        dateStr,
+        bills: sharedBills.filter((b) => b.dueDate === dateStr)
+      });
+    }
+    return cells;
+  }, [sharedCalendarMonth, sharedBills]);
+
+  const renderDualAmount = (usdAmount: number, size: 'sm' | 'md' | 'lg' = 'md', color?: string) => {
+    const bsVal = usdAmount * rates.bcvUsd;
+    return (
+      <div style={color ? { color } : undefined}>
+        {(displayCurrency === 'BOTH' || displayCurrency === 'USD') && (
+          <span
+            className={`font-extrabold block ${
+              size === 'lg' ? 'text-2xl sm:text-3xl' : size === 'sm' ? 'text-sm' : 'text-lg'
+            }`}
+          >
+            {formatUSD(usdAmount)}
+          </span>
+        )}
+        {(displayCurrency === 'BOTH' || displayCurrency === 'BS') && (
+          <span
+            className={`font-semibold block ${
+              displayCurrency === 'BS' ? 'text-base' : 'text-xs'
+            }`}
+            style={displayCurrency !== 'BS' ? { color: theme.mutedText } : undefined}
+          >
+            {formatBs(bsVal)}
+          </span>
+        )}
+      </div>
+    );
+  };
+
+  // ============================================================================
+  // PANTALLA DE CARGA O LOGIN / REGISTRO (SI NO HAY SESIÓN INICIADA)
+  // ============================================================================
+  if (authLoading) {
+    return (
+      <div
+        className="min-h-screen flex flex-col items-center justify-center p-6"
+        style={{ backgroundColor: theme.bgMain, color: theme.textMain }}
+      >
+        <img
+          src="/icon-liquidao.jpg.jpeg"
+          alt="Liquidao"
+          className="w-24 h-24 rounded-3xl shadow-xl object-cover mb-4 animate-bounce"
+        />
+        <p className="font-extrabold text-lg">Cargando Liquidao...</p>
+      </div>
+    );
+  }
+
+  if (!authUser || !userProfile) {
+    return (
+      <div
+        className="min-h-screen flex items-center justify-center p-4"
+        style={{ backgroundColor: theme.bgMain, color: theme.textMain }}
+      >
+        <div
+          className="max-w-md w-full rounded-3xl p-6 sm:p-8 shadow-xl border space-y-5"
+          style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+        >
+          <div className="text-center space-y-2">
+            <img
+              src="/icon-liquidao.jpg.jpeg"
+              alt="Logo Liquidao"
+              className="w-24 h-24 rounded-3xl mx-auto shadow-lg object-cover"
+            />
+            <h1 className="text-2xl font-black tracking-tight">LIQUIDAO</h1>
+            <p className="text-xs italic" style={{ color: theme.mutedText }}>
+              “Llegó el pago, pagué todo y ya estoy pidiendo fiado.”
+            </p>
+          </div>
+
+          <div
+            className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl"
+            style={{ backgroundColor: theme.bgMain }}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setAuthMode('login');
+                setAuthError('');
+              }}
+              className="py-2.5 rounded-xl text-xs font-extrabold flex items-center justify-center gap-1.5 transition"
+              style={
+                authMode === 'login'
+                  ? { backgroundColor: theme.accentPrimary, color: '#ffffff' }
+                  : { color: theme.mutedText }
+              }
+            >
+              <LogIn className="w-3.5 h-3.5" />
+              Iniciar Sesión
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAuthMode('register');
+                setAuthError('');
+              }}
+              className="py-2.5 rounded-xl text-xs font-extrabold flex items-center justify-center gap-1.5 transition"
+              style={
+                authMode === 'register'
+                  ? { backgroundColor: theme.accentPrimary, color: '#ffffff' }
+                  : { color: theme.mutedText }
+              }
+            >
+              <UserPlus className="w-3.5 h-3.5" />
+              Crear Cuenta
+            </button>
+          </div>
+
+          <form onSubmit={handleAuthSubmit} className="space-y-3.5">
+            {authMode === 'register' && (
+              <div>
+                <label className="block text-xs font-bold mb-1">Tu Nombre</label>
+                <input
+                  type="text"
+                  required
+                  value={authForm.name}
+                  onChange={(e) => setAuthForm({ ...authForm, name: e.target.value })}
+                  placeholder="Ej. María De Los Ángeles"
+                  className="w-full px-3.5 py-2.5 rounded-xl text-sm font-semibold border focus:outline-none"
+                  style={{
+                    backgroundColor: theme.bgMain,
+                    color: theme.textMain,
+                    borderColor: theme.border
+                  }}
+                />
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-bold mb-1">Usuario</label>
+              <input
+                type="text"
+                required
+                value={authForm.username}
+                onChange={(e) => setAuthForm({ ...authForm, username: e.target.value })}
+                placeholder="Ej. maria (sin espacios)"
+                className="w-full px-3.5 py-2.5 rounded-xl text-sm font-semibold border focus:outline-none"
+                style={{
+                  backgroundColor: theme.bgMain,
+                  color: theme.textMain,
+                  borderColor: theme.border
+                }}
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold mb-1">Clave (mínimo 6 caracteres)</label>
+              <input
+                type="password"
+                required
+                value={authForm.password}
+                onChange={(e) => setAuthForm({ ...authForm, password: e.target.value })}
+                placeholder="••••••••"
+                className="w-full px-3.5 py-2.5 rounded-xl text-sm font-semibold border focus:outline-none"
+                style={{
+                  backgroundColor: theme.bgMain,
+                  color: theme.textMain,
+                  borderColor: theme.border
+                }}
+              />
+            </div>
+
+            {authError && (
+              <p className="text-xs font-bold text-center" style={{ color: theme.accentAlert }}>
+                {authError}
+              </p>
+            )}
+
+            <button
+              type="submit"
+              disabled={authSubmitting}
+              className="w-full py-3 rounded-2xl text-sm font-extrabold text-white shadow-lg transition disabled:opacity-60"
+              style={{ backgroundColor: theme.accentPrimary }}
+            >
+              {authSubmitting
+                ? 'Conectando...'
+                : authMode === 'register'
+                ? 'Crear Mi Cuenta Privada'
+                : 'Entrar a Liquidao'}
+            </button>
+          </form>
+
+          {/* Selector rápido de tema en pantalla de login */}
+          <div className="pt-2 border-t flex items-center justify-center gap-2" style={{ borderColor: theme.border }}>
+            <span className="text-[11px] font-semibold" style={{ color: theme.mutedText }}>
+              Tema:
+            </span>
+            {Object.values(THEMES).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setThemeKey(t.id as ThemeKey)}
+                title={t.name}
+                className={`w-6 h-6 rounded-full border-2 transition ${
+                  themeKey === t.id ? 'scale-110 ring-2' : 'opacity-75'
+                }`}
+                style={{ backgroundColor: t.accentPrimary, borderColor: t.bgCard }}
+              />
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // ============================================================================
+  // INTERFAZ PRINCIPAL DE LIQUIDAO (CON SESIÓN ACTIVA)
+  // ============================================================================
+  return (
+    <div
+      className="min-h-screen pb-24 md:pb-10 transition-colors"
+      style={{ backgroundColor: theme.bgMain, color: theme.textMain }}
+    >
+      {/* TOAST */}
+      {toast && (
+        <div className="fixed top-4 right-4 z-50 max-w-sm">
+          <div
+            className="flex items-center gap-2.5 px-4 py-3 rounded-2xl shadow-xl text-xs sm:text-sm font-bold text-white"
+            style={{
+              backgroundColor: toast.type === 'error' ? theme.accentAlert : theme.accentPrimary
+            }}
+          >
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>{toast.msg}</span>
+          </div>
+        </div>
+      )}
+
+      {/* BARRA DE TASAS BCV EN VIVO */}
+      <div
+        className="text-xs py-2 px-4 border-b"
+        style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+      >
+        <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-3 sm:gap-5">
+            <button onClick={() => setShowRatesModal(true)} className="flex items-center gap-1.5">
+              <span
+                className="px-1.5 py-0.5 rounded font-extrabold text-white"
+                style={{ backgroundColor: theme.accentPrimary }}
+              >
+                BCV $
+              </span>
+              <span className="font-extrabold">Bs. {Number(rates.bcvUsd).toFixed(2)}</span>
+            </button>
+
+            <button onClick={() => setShowRatesModal(true)} className="flex items-center gap-1.5">
+              <span className="px-1.5 py-0.5 rounded font-extrabold bg-sky-600 text-white">
+                BCV €
+              </span>
+              <span className="font-extrabold">Bs. {Number(rates.bcvEur).toFixed(2)}</span>
+            </button>
+
+            <button onClick={() => setShowRatesModal(true)} className="flex items-center gap-1.5">
+              <span
+                className="px-1.5 py-0.5 rounded font-extrabold text-white"
+                style={{ backgroundColor: theme.accentAlert }}
+              >
+                USDT
+              </span>
+              <span className="font-extrabold">Bs. {Number(rates.usdt).toFixed(2)}</span>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => fetchLiveVenezuelanRates(false)}
+              disabled={loadingRates}
+              className="flex items-center gap-1 px-2.5 py-1 rounded-lg font-bold text-white"
+              style={{ backgroundColor: theme.accentPrimary }}
+            >
+              <RefreshCw className={`w-3 h-3 ${loadingRates ? 'animate-spin' : ''}`} />
+              <span>BCV</span>
+            </button>
+            <button
+              onClick={() => setShowRatesModal(true)}
+              className="flex items-center gap-1 px-2.5 py-1 rounded-lg font-bold border"
+              style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+            >
+              <Edit3 className="w-3 h-3" />
+              <span>Editar</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* HEADER PRINCIPAL */}
+      <header
+        className="sticky top-0 z-30 backdrop-blur-lg border-b"
+        style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+      >
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-3">
+            <img
+              src="/icon-liquidao.jpg.jpeg"
+              alt="Liquidao"
+              className="w-10 h-10 rounded-xl object-cover shadow-sm"
+            />
+            <div>
+              <div className="flex items-center gap-1.5">
+                <span className="font-black text-base tracking-tight">LIQUIDAO</span>
+                <span
+                  className="text-[10px] px-1.5 py-0.5 rounded font-extrabold text-white"
+                  style={{ backgroundColor: theme.accentPrimary }}
+                >
+                  VE
+                </span>
+              </div>
+              <p className="text-xs font-bold" style={{ color: theme.mutedText }}>
+                Hola, {userProfile.name} (@{userProfile.username})
+              </p>
+            </div>
+          </div>
+
+          {/* Controles Derecha */}
+          <div className="flex items-center gap-1.5 sm:gap-2">
+            <div
+              className="hidden sm:flex items-center p-1 rounded-xl text-[11px] font-bold border"
+              style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+            >
+              {[
+                { id: 'BOTH', label: '$ + Bs.' },
+                { id: 'USD', label: 'Solo $' },
+                { id: 'BS', label: 'Solo Bs.' }
+              ].map((m) => (
+                <button
+                  key={m.id}
+                  onClick={() => setDisplayCurrency(m.id as any)}
+                  className="px-2 py-1 rounded-lg transition"
+                  style={
+                    displayCurrency === m.id
+                      ? { backgroundColor: theme.accentPrimary, color: '#fff' }
+                      : undefined
+                  }
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Selector de Temas */}
+            <button
+              onClick={() => setShowThemeModal(true)}
+              className="p-2 rounded-xl border transition"
+              style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+              title="Cambiar tema de color"
+            >
+              <Palette className="w-4 h-4" style={{ color: theme.accentPrimary }} />
+            </button>
+
+            {/* Campana Notificaciones */}
+            <button
+              onClick={() => setShowNotifDrawer(true)}
+              className="relative p-2 rounded-xl border transition"
+              style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+            >
+              <Bell className="w-4 h-4" />
+              {upcomingNotifications.length > 0 && (
+                <span
+                  className="absolute -top-1 -right-1 w-4 h-4 rounded-full text-white text-[10px] font-bold flex items-center justify-center"
+                  style={{ backgroundColor: theme.accentAlert }}
+                >
+                  {upcomingNotifications.length}
+                </span>
+              )}
+            </button>
+
+            {/* Pareja */}
+            <button
+              onClick={() => setShowPartnerLinkModal(true)}
+              className="flex items-center gap-1.5 px-2.5 py-2 rounded-xl text-xs font-bold border"
+              style={
+                userProfile.linkedPartnerUid
+                  ? { backgroundColor: theme.accentAlert, color: '#fff', borderColor: 'transparent' }
+                  : { backgroundColor: theme.bgCard, borderColor: theme.border }
+              }
+            >
+              <Heart className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">
+                {userProfile.linkedPartnerName
+                  ? `Con ${userProfile.linkedPartnerName.split(' ')[0]}`
+                  : 'Vincular Pareja'}
+              </span>
+            </button>
+
+            <button
+              onClick={() => setShowInstallModal(true)}
+              className="p-2 rounded-xl border hidden sm:flex"
+              style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+              title="Instalar en teléfono"
+            >
+              <Smartphone className="w-4 h-4" />
+            </button>
+
+            <button
+              onClick={() => signOut(auth)}
+              className="p-2 rounded-xl border"
+              style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+              title="Cerrar sesión"
+            >
+              <LogOut className="w-4 h-4" style={{ color: theme.accentAlert }} />
+            </button>
+          </div>
+        </div>
+
+        {/* NAVEGACIÓN DESKTOP */}
+        <nav className="hidden md:block border-t" style={{ borderColor: theme.border }}>
+          <div className="max-w-7xl mx-auto px-6 flex items-center justify-between py-1.5">
+            <div className="flex items-center gap-1">
+              {[
+                { id: 'dashboard', label: 'Resumen', icon: PieChartIcon },
+                { id: 'movimientos', label: 'Gastos e Ingresos', icon: Receipt },
+                { id: 'cashea', label: 'Cuotas Cashea', icon: ShoppingBag },
+                { id: 'pagos', label: 'Mis Pagos', icon: Calendar },
+                { id: 'compartidos', label: 'Compartidos (50/50)', icon: Heart },
+                { id: 'nomina', label: 'Cuenta Nómina', icon: Building2 }
+              ].map((tab) => {
+                const Icon = tab.icon;
+                const active = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    onClick={() => setActiveTab(tab.id)}
+                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition"
+                    style={
+                      active
+                        ? { backgroundColor: theme.accentPrimary, color: '#ffffff' }
+                        : { color: theme.textMain }
+                    }
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <button
+              onClick={() => setShowTxModal(true)}
+              className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-white text-xs font-extrabold shadow-sm"
+              style={{ backgroundColor: theme.accentPrimary }}
+            >
+              <Plus className="w-4 h-4" />
+              Registrar Pago / Gasto
+            </button>
+          </div>
+        </nav>
+      </header>
+
+      {/* CONTENIDO PRINCIPAL */}
+      <main className="max-w-7xl mx-auto px-4 sm:px-6 pt-5 space-y-6">
+        {/* Banner Superior */}
+        <div
+          className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-3xl border"
+          style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+        >
+          <div className="flex items-center gap-3">
+            <div
+              className="w-10 h-10 rounded-2xl flex items-center justify-center text-white"
+              style={{ backgroundColor: theme.accentPrimary }}
+            >
+              <ShieldCheck className="w-5 h-5" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-extrabold text-sm">Cuenta Privada de {userProfile.name}</span>
+                <span
+                  className="text-[11px] px-2 py-0.5 rounded-full font-mono font-bold"
+                  style={{ backgroundColor: theme.bgMain }}
+                >
+                  Código Pareja: {userProfile.partnerCode}
+                </span>
+              </div>
+              <p className="text-[11px]" style={{ color: theme.mutedText }}>
+                Tus gastos personales y saldo son 100% privados. Solo compartes los recibos 50/50.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <input
+              type="month"
+              value={selectedMonth}
+              onChange={(e) => setSelectedMonth(e.target.value)}
+              className="px-3 py-2 rounded-xl text-xs font-bold border"
+              style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+            />
+            <button
+              onClick={() => setShowTxModal(true)}
+              className="md:hidden flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-white text-xs font-extrabold shadow"
+              style={{ backgroundColor: theme.accentPrimary }}
+            >
+              <Plus className="w-4 h-4" />
+              Registrar
+            </button>
+          </div>
+        </div>
+
+        {/* VISTA 1: RESUMEN */}
+        {activeTab === 'dashboard' && (
+          <div className="space-y-6">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div
+                className="p-5 rounded-3xl shadow-md text-white"
+                style={{ backgroundColor: theme.accentPrimary }}
+              >
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-xs font-bold opacity-90">Saldo Disponible</span>
+                  <Wallet className="w-4 h-4" />
+                </div>
+                <div className="text-2xl font-black">{formatUSD(summary.balanceUSD)}</div>
+                <div className="text-xs font-bold opacity-90 mt-0.5">{formatBs(summary.balanceBs)}</div>
+                <p className="text-[10px] opacity-80 mt-3">{userProfile.payroll?.bankName}</p>
+              </div>
+
+              <div
+                className="p-5 rounded-3xl border"
+                style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+              >
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-xs font-bold" style={{ color: theme.mutedText }}>
+                    Ingresos del Mes
+                  </span>
+                  <TrendingUp className="w-4 h-4" style={{ color: theme.accentPrimary }} />
+                </div>
+                {renderDualAmount(summary.monthIncomeUSD, 'md', theme.accentPrimary)}
+              </div>
+
+              <div
+                className="p-5 rounded-3xl border"
+                style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+              >
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-xs font-bold" style={{ color: theme.mutedText }}>
+                    Gastos del Mes
+                  </span>
+                  <TrendingDown className="w-4 h-4" style={{ color: theme.accentAlert }} />
+                </div>
+                {renderDualAmount(summary.totalExpensesUSD, 'md')}
+              </div>
+
+              <div
+                onClick={() => setActiveTab('cashea')}
+                className="cursor-pointer p-5 rounded-3xl border transition hover:opacity-95"
+                style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+              >
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-xs font-bold" style={{ color: theme.mutedText }}>
+                    Cuotas Cashea Pendientes
+                  </span>
+                  <ShoppingBag className="w-4 h-4" style={{ color: theme.accentAlert }} />
+                </div>
+                {renderDualAmount(casheaSummary.pendingTotalUSD, 'md')}
+                <p className="text-[11px] font-bold mt-2" style={{ color: theme.accentPrimary }}>
+                  {casheaSummary.pendingInstallmentsCount} cuotas pendientes →
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+              {/* Últimos Movimientos */}
+              <div
+                className="lg:col-span-2 p-5 rounded-3xl border"
+                style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+              >
+                <div className="flex items-center justify-between mb-4">
+                  <h3 className="font-extrabold text-base">Últimos Movimientos</h3>
+                  <button
+                    onClick={() => setActiveTab('movimientos')}
+                    className="text-xs font-bold underline"
+                    style={{ color: theme.accentPrimary }}
+                  >
+                    Ver todos
+                  </button>
+                </div>
+                <div className="space-y-2.5">
+                  {monthTransactions.slice(0, 5).map((tx) => {
+                    const isInc = tx.kind === 'income';
+                    return (
+                      <div
+                        key={tx.id}
+                        className="flex items-center justify-between p-3 rounded-2xl"
+                        style={{ backgroundColor: theme.bgMain }}
+                      >
+                        <div className="min-w-0 pr-2">
+                          <p className="text-sm font-bold truncate">{tx.description}</p>
+                          <p className="text-[11px]" style={{ color: theme.mutedText }}>
+                            {tx.date} • {tx.bankName}
+                          </p>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <span
+                            className="text-sm font-extrabold block"
+                            style={{ color: isInc ? theme.accentPrimary : theme.textMain }}
+                          >
+                            {isInc ? '+' : '-'}
+                            {formatUSD(tx.amountUSD)}
+                          </span>
+                          <span className="text-[11px]" style={{ color: theme.mutedText }}>
+                            {formatBs(tx.amountBs || tx.amountUSD * rates.bcvUsd)}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                  {monthTransactions.length === 0 && (
+                    <p className="text-xs text-center py-6" style={{ color: theme.mutedText }}>
+                      Aún no tienes movimientos este mes. ¡Toca "Registrar" para empezar!
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              {/* Distribución Gráfica */}
+              <div
+                className="p-5 rounded-3xl border flex flex-col justify-between"
+                style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+              >
+                <h3 className="font-extrabold text-base mb-2">Distribución de Gastos</h3>
+                {chartData.length > 0 ? (
+                  <div className="h-52">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <PieChart>
+                        <Pie
+                          data={chartData}
+                          dataKey="value"
+                          nameKey="name"
+                          cx="50%"
+                          cy="50%"
+                          innerRadius={45}
+                          outerRadius={72}
+                          paddingAngle={4}
+                        >
+                          {chartData.map((entry, idx) => (
+                            <Cell key={idx} fill={entry.color} />
+                          ))}
+                        </Pie>
+                        <Tooltip formatter={(v: any) => formatUSD(Number(v))} />
+                      </PieChart>
+                    </ResponsiveContainer>
+                  </div>
+                ) : (
+                  <p className="text-xs text-center py-12" style={{ color: theme.mutedText }}>
+                    Registra un gasto para ver el gráfico.
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* VISTA 2: MOVIMIENTOS */}
+        {activeTab === 'movimientos' && (
+          <div
+            className="p-5 rounded-3xl border space-y-4"
+            style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <h2 className="text-lg font-extrabold">Historial de Gastos e Ingresos</h2>
+              <button
+                onClick={() => setShowTxModal(true)}
+                className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-white text-xs font-extrabold self-start"
+                style={{ backgroundColor: theme.accentPrimary }}
+              >
+                <Plus className="w-4 h-4" />
+                Nuevo Movimiento
+              </button>
+            </div>
+
+            <div className="flex flex-col md:flex-row gap-3">
+              <div className="relative flex-1">
+                <Search
+                  className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2"
+                  style={{ color: theme.mutedText }}
+                />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Buscar concepto..."
+                  className="w-full pl-10 pr-4 py-2.5 rounded-2xl text-sm border"
+                  style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+                />
+              </div>
+              <select
+                value={filterBank}
+                onChange={(e) => setFilterBank(e.target.value)}
+                className="px-3.5 py-2.5 rounded-2xl text-xs font-bold border"
+                style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+              >
+                <option value="todos">Todos los Bancos</option>
+                {MOVEMENT_BANK_OPTIONS.map((b) => (
+                  <option key={b} value={b}>
+                    {b}
+                  </option>
+                ))}
+              </select>
+              <div className="flex items-center gap-1.5 overflow-x-auto">
+                {[
+                  { id: 'todos', label: 'Todos' },
+                  { id: 'fijo', label: 'Fijos' },
+                  { id: 'variable', label: 'Diarios' },
+                  { id: 'imprevisto', label: 'Imprevistos' },
+                  { id: 'cashea', label: 'Cashea' },
+                  { id: 'ingreso', label: 'Ingresos' }
+                ].map((f) => (
+                  <button
+                    key={f.id}
+                    onClick={() => setFilterType(f.id)}
+                    className="px-3 py-2 rounded-xl text-xs font-bold whitespace-nowrap"
+                    style={
+                      filterType === f.id
+                        ? { backgroundColor: theme.accentPrimary, color: '#fff' }
+                        : { backgroundColor: theme.bgMain }
+                    }
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              {filteredTransactions.map((tx) => {
+                const isInc = tx.kind === 'income';
+                return (
+                  <div
+                    key={tx.id}
+                    className="p-3.5 rounded-2xl flex items-center justify-between gap-3"
+                    style={{ backgroundColor: theme.bgMain }}
+                  >
+                    <div className="min-w-0">
+                      <p className="font-bold text-sm">{tx.description}</p>
+                      <p className="text-xs" style={{ color: theme.mutedText }}>
+                        {tx.category} • {tx.date} • {tx.bankName} • Tasa {tx.rateLabel}: Bs. {tx.rateUsed}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-3 shrink-0">
+                      <div className="text-right">
+                        <span
+                          className="text-sm font-extrabold block"
+                          style={{ color: isInc ? theme.accentPrimary : theme.textMain }}
+                        >
+                          {isInc ? '+' : '-'}
+                          {formatUSD(tx.amountUSD)}
+                        </span>
+                        <span className="text-[11px]" style={{ color: theme.mutedText }}>
+                          {formatBs(tx.amountBs || tx.amountUSD * rates.bcvUsd)}
+                        </span>
+                      </div>
+                      <button
+                        onClick={() =>
+                          saveUserCloudData({
+                            transactions: transactions.filter((item) => item.id !== tx.id)
+                          })
+                        }
+                        className="p-2"
+                        style={{ color: theme.accentAlert }}
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* VISTA 3: CUOTAS CASHEA */}
+        {activeTab === 'cashea' && (
+          <div
+            className="p-5 rounded-3xl border space-y-5"
+            style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-extrabold">Mis Cuotas de Cashea</h2>
+                <p className="text-xs" style={{ color: theme.mutedText }}>
+                  Control de cuotas quincenales sin interés
+                </p>
+              </div>
+              <button
+                onClick={() => setShowCasheaModal(true)}
+                className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-white text-xs font-extrabold self-start"
+                style={{ backgroundColor: theme.accentPrimary }}
+              >
+                <Plus className="w-4 h-4" />
+                Nueva Compra Cashea
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {casheaPlans.map((plan) => (
+                <div
+                  key={plan.id}
+                  className="p-4 rounded-2xl border space-y-3"
+                  style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+                >
+                  <div className="flex items-start justify-between">
+                    <div>
+                      <h3 className="font-extrabold text-base">{plan.storeName}</h3>
+                      <p className="text-xs" style={{ color: theme.mutedText }}>
+                        {plan.itemDescription} • Total: {formatUSD(plan.totalUSD)}
+                      </p>
+                    </div>
+                    <button
+                      onClick={() =>
+                        saveUserCloudData({
+                          casheaPlans: casheaPlans.filter((p) => p.id !== plan.id)
+                        })
+                      }
+                      style={{ color: theme.accentAlert }}
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="space-y-2">
+                    {plan.installments.map((inst: any) => (
+                      <div
+                        key={inst.number}
+                        className="flex items-center justify-between p-2.5 rounded-xl border"
+                        style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                      >
+                        <div>
+                          <p className="text-xs font-bold">
+                            Cuota {inst.number}/{plan.installmentsCount}
+                          </p>
+                          <p className="text-[11px]" style={{ color: theme.mutedText }}>
+                            Vence: {inst.dueDate} • {formatBs(inst.amountUSD * rates.bcvUsd)}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-extrabold">{formatUSD(inst.amountUSD)}</span>
+                          {inst.paid ? (
+                            <span
+                              className="px-2.5 py-1 rounded-lg text-[11px] font-bold text-white"
+                              style={{ backgroundColor: theme.accentPrimary }}
+                            >
+                              Pagada ✓
+                            </span>
+                          ) : (
+                            <button
+                              onClick={() => handlePayCasheaInstallment(plan.id, inst.number)}
+                              className="px-3 py-1.5 rounded-lg text-white text-[11px] font-bold"
+                              style={{ backgroundColor: theme.accentAlert }}
+                            >
+                              Pagar
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* VISTA 4: PAGOS PROGRAMADOS */}
+        {activeTab === 'pagos' && (
+          <div
+            className="p-5 rounded-3xl border space-y-4"
+            style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-lg font-extrabold">Mis Pagos Programados</h2>
+              <button
+                onClick={() => setShowPayModal(true)}
+                className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-white text-xs font-extrabold"
+                style={{ backgroundColor: theme.accentPrimary }}
+              >
+                <Plus className="w-4 h-4" />
+                Nuevo Pago
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              {scheduledPayments.map((pay) => {
+                const isPaid = pay.status === 'pagado';
+                return (
+                  <div
+                    key={pay.id}
+                    className="p-4 rounded-2xl border flex flex-col justify-between"
+                    style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+                  >
+                    <div>
+                      <div className="flex items-center justify-between">
+                        <span
+                          className="text-[10px] font-bold px-2 py-0.5 rounded-full text-white"
+                          style={{
+                            backgroundColor: isPaid ? theme.accentPrimary : theme.accentAlert
+                          }}
+                        >
+                          {isPaid ? 'Pagado' : 'Pendiente'}
+                        </span>
+                        <button
+                          onClick={() =>
+                            saveUserCloudData({
+                              scheduledPayments: scheduledPayments.filter((p) => p.id !== pay.id)
+                            })
+                          }
+                          style={{ color: theme.accentAlert }}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      <h3 className="font-bold text-base mt-2">{pay.title}</h3>
+                      <div className="mt-1">{renderDualAmount(pay.amountUSD, 'md')}</div>
+                      <p className="text-xs mt-1" style={{ color: theme.mutedText }}>
+                        Vence: {pay.dueDate} • {pay.bankName}
+                      </p>
+                    </div>
+
+                    <button
+                      onClick={() => handleTogglePersonalPayment(pay)}
+                      className="mt-4 w-full py-2 rounded-xl text-xs font-bold text-white"
+                      style={{ backgroundColor: theme.accentPrimary }}
+                    >
+                      {isPaid ? 'Desmarcar' : 'Marcar Pagado'}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* VISTA 5: PAGOS COMPARTIDOS CON PAREJA (50% / 50% EN TIEMPO REAL) */}
+        {activeTab === 'compartidos' && (
+          <div className="space-y-6">
+            {!userProfile.linkedPartnerUid ? (
+              <div
+                className="p-8 rounded-3xl border text-center max-w-lg mx-auto space-y-4"
+                style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+              >
+                <Link2 className="w-10 h-10 mx-auto" style={{ color: theme.accentAlert }} />
+                <h2 className="text-lg font-extrabold">Vincula tu Teléfono con el de tu Pareja</h2>
+                <p className="text-xs leading-relaxed" style={{ color: theme.mutedText }}>
+                  Cuando tu pareja cree su cuenta en su teléfono, compartan sus códigos. Solo los pagos compartidos 50/50 se sincronizarán entre ambos.
+                </p>
+                <div
+                  className="p-3 rounded-2xl text-xs font-bold"
+                  style={{ backgroundColor: theme.bgMain }}
+                >
+                  Tu Código de Pareja: <span className="font-mono text-base">{userProfile.partnerCode}</span>
+                </div>
+                <button
+                  onClick={() => setShowPartnerLinkModal(true)}
+                  className="px-5 py-2.5 rounded-xl text-white text-xs font-extrabold"
+                  style={{ backgroundColor: theme.accentPrimary }}
+                >
+                  Ingresar Código de Mi Pareja
+                </button>
+              </div>
+            ) : (
+              <>
+                <div
+                  className="p-5 rounded-3xl border flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                >
+                  <div>
+                    <h2 className="text-lg font-extrabold">
+                      Pagos Compartidos: {userProfile.name} & {userProfile.linkedPartnerName}
+                    </h2>
+                    <p className="text-xs" style={{ color: theme.mutedText }}>
+                      Sincronizado en vivo entre ambos teléfonos • División automática 50% / 50%
+                    </p>
+                  </div>
+                  <button
+                    onClick={() => setShowSharedModal(true)}
+                    className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-white text-xs font-extrabold self-start"
+                    style={{ backgroundColor: theme.accentAlert }}
+                  >
+                    <Plus className="w-4 h-4" />
+                    Agregar Pago Compartido
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                  {/* Calendario */}
+                  <div
+                    className="lg:col-span-2 p-5 rounded-3xl border"
+                    style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                  >
+                    <div className="flex items-center justify-between mb-4">
+                      <h3 className="font-extrabold text-base">Calendario Compartido</h3>
+                      <input
+                        type="month"
+                        value={sharedCalendarMonth}
+                        onChange={(e) => setSharedCalendarMonth(e.target.value)}
+                        className="px-3 py-1.5 rounded-xl text-xs font-bold border"
+                        style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+                      />
+                    </div>
+                    <div className="grid grid-cols-7 gap-1 text-center text-[10px] font-bold mb-2">
+                      {['DOM', 'LUN', 'MAR', 'MIÉ', 'JUE', 'VIE', 'SÁB'].map((d) => (
+                        <div key={d}>{d}</div>
+                      ))}
+                    </div>
+                    <div className="grid grid-cols-7 gap-1.5">
+                      {sharedCalendarDays.map((cell, idx) => {
+                        if (!cell) return <div key={`empty_${idx}`} className="h-16" />;
+                        const hasBills = cell.bills.length > 0;
+                        return (
+                          <div
+                            key={cell.dateStr}
+                            className="h-16 p-1.5 rounded-xl border flex flex-col justify-between"
+                            style={{
+                              backgroundColor: theme.bgMain,
+                              borderColor: hasBills ? theme.accentAlert : theme.border
+                            }}
+                          >
+                            <span className="text-[11px] font-bold">{cell.day}</span>
+                            {hasBills && (
+                              <span
+                                className="text-[9px] font-bold px-1 py-0.5 rounded text-white truncate"
+                                style={{ backgroundColor: theme.accentAlert }}
+                              >
+                                {cell.bills[0].title}
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Lista 50/50 */}
+                  <div
+                    className="p-5 rounded-3xl border space-y-3"
+                    style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                  >
+                    <h3 className="font-extrabold text-base">Mitad y Mitad (50%)</h3>
+                    {sharedBills.map((bill) => {
+                      const halfUSD = bill.totalUSD / 2;
+                      const myPaid = !!bill.paidBy?.[userProfile.uid];
+                      const partnerPaid = !!bill.paidBy?.[userProfile.linkedPartnerUid];
+                      return (
+                        <div
+                          key={bill.id}
+                          className="p-4 rounded-2xl border space-y-2.5"
+                          style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+                        >
+                          <div className="flex items-start justify-between">
+                            <div>
+                              <h4 className="font-bold text-sm">{bill.title}</h4>
+                              <p className="text-[11px]" style={{ color: theme.mutedText }}>
+                                Vence: {bill.dueDate}
+                              </p>
+                            </div>
+                            <button
+                              onClick={() => handleDeleteSharedBill(bill.id)}
+                              style={{ color: theme.accentAlert }}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+
+                          <div
+                            className="p-2.5 rounded-xl text-xs space-y-1"
+                            style={{ backgroundColor: theme.bgCard }}
+                          >
+                            <div className="flex justify-between">
+                              <span>Total Completo:</span>
+                              <strong>{formatUSD(bill.totalUSD)}</strong>
+                            </div>
+                            <div className="flex justify-between font-extrabold" style={{ color: theme.accentAlert }}>
+                              <span>Tu 50%:</span>
+                              <span>
+                                {formatUSD(halfUSD)} ({formatBs(halfUSD * rates.bcvUsd)})
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span>
+                              {userProfile.linkedPartnerName?.split(' ')[0]}:{' '}
+                              <strong>{partnerPaid ? 'Pagó ✓' : 'Pendiente'}</strong>
+                            </span>
+                            <button
+                              onClick={() => handleToggleMyHalfShared(bill)}
+                              className="px-3 py-1.5 rounded-lg font-bold text-white"
+                              style={{
+                                backgroundColor: myPaid ? theme.accentPrimary : theme.accentAlert
+                              }}
+                            >
+                              {myPaid ? 'Mi 50% Pagado ✓' : 'Pagar Mi 50%'}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* VISTA 6: CUENTA NÓMINA */}
+        {activeTab === 'nomina' && (
+          <div
+            className="max-w-2xl p-6 rounded-3xl border space-y-5"
+            style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+          >
+            <h2 className="text-lg font-extrabold">Mi Cuenta Nómina ({userProfile.name})</h2>
+
+            <div className="space-y-4">
+              <div>
+                <label className="block text-xs font-bold mb-1">Banco Nómina</label>
+                <select
+                  value={userProfile.payroll?.bankName || '0134 - Banesco Banco Universal'}
+                  onChange={(e) =>
+                    saveUserCloudData({
+                      payroll: { ...userProfile.payroll, bankName: e.target.value }
+                    })
+                  }
+                  className="w-full px-3.5 py-3 rounded-xl text-sm font-bold border"
+                  style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+                >
+                  {VENEZUELAN_BANK_OPTIONS.map((b) => (
+                    <option key={b} value={b}>
+                      {b}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold mb-1">Sueldo Mensual ($)</label>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={userProfile.payroll?.salaryUSD ?? ''}
+                    onChange={(e) =>
+                      saveUserCloudData({
+                        payroll: {
+                          ...userProfile.payroll,
+                          salaryUSD: e.target.value === '' ? 0 : parseAmountInput(e.target.value)
+                        }
+                      })
+                    }
+                    className="w-full px-3.5 py-2.5 rounded-xl text-sm font-extrabold border"
+                    style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold mb-1">Saldo Inicial Base ($)</label>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={userProfile.payroll?.initialBalanceUSD ?? ''}
+                    onChange={(e) =>
+                      saveUserCloudData({
+                        payroll: {
+                          ...userProfile.payroll,
+                          initialBalanceUSD:
+                            e.target.value === '' ? 0 : parseAmountInput(e.target.value)
+                        }
+                      })
+                    }
+                    className="w-full px-3.5 py-2.5 rounded-xl text-sm font-extrabold border"
+                    style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+                  />
+                </div>
+              </div>
+
+              <p className="text-xs" style={{ color: theme.mutedText }}>
+                Quincena estimada (50% cada 15 y 30):{' '}
+                <strong>{formatUSD((Number(userProfile.payroll?.salaryUSD) || 0) / 2)}</strong>
+              </p>
+            </div>
+          </div>
+        )}
+      </main>
+
+      {/* BARRA INFERIOR MÓVIL */}
+      <nav
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t px-1 py-1.5"
+        style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+      >
+        <div className="flex items-center justify-around">
+          {[
+            { id: 'dashboard', label: 'Inicio', icon: PieChartIcon },
+            { id: 'movimientos', label: 'Gastos', icon: Receipt },
+            { id: 'cashea', label: 'Cashea', icon: ShoppingBag },
+            { id: 'compartidos', label: 'Pareja', icon: Heart },
+            { id: 'nomina', label: 'Nómina', icon: Building2 }
+          ].map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => setActiveTab(item.id)}
+                className="flex flex-col items-center gap-0.5 py-1 px-2.5 rounded-xl"
+                style={{ color: active ? theme.accentPrimary : theme.mutedText }}
+              >
+                <Icon className="w-5 h-5" />
+                <span className="text-[10px] font-bold">{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
+      {/* ====================================================================
+          MODAL TEMAS DE COLOR LIQUIDAO (4 PALETAS EXACTAS)
+         ==================================================================== */}
+      {showThemeModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            className="rounded-3xl max-w-md w-full p-6 shadow-2xl border space-y-4"
+            style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-lg font-extrabold">Temas de Color Liquidao</h3>
+              <button
+                onClick={() => setShowThemeModal(false)}
+                className="p-1.5 rounded-xl"
+                style={{ backgroundColor: theme.bgCard }}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2.5">
+              {Object.values(THEMES).map((t) => (
+                <button
+                  key={t.id}
+                  onClick={() => {
+                    setThemeKey(t.id as ThemeKey);
+                    setShowThemeModal(false);
+                  }}
+                  className="w-full p-3.5 rounded-2xl border flex items-center justify-between text-left transition"
+                  style={{
+                    backgroundColor: t.bgCard,
+                    color: t.textMain,
+                    borderColor: themeKey === t.id ? t.accentPrimary : 'transparent',
+                    borderWidth: themeKey === t.id ? 2 : 1
+                  }}
+                >
+                  <div>
+                    <p className="font-extrabold text-sm">{t.name}</p>
+                    <p className="text-[11px] opacity-75">
+                      Fondo {t.bgMain} • Acento {t.accentPrimary}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="w-5 h-5 rounded-full" style={{ backgroundColor: t.bgMain }} />
+                    <span className="w-5 h-5 rounded-full" style={{ backgroundColor: t.accentPrimary }} />
+                    <span className="w-5 h-5 rounded-full" style={{ backgroundColor: t.accentAlert }} />
+                  </div>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL REGISTRAR MOVIMIENTO */}
+      {showTxModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            className="rounded-3xl max-w-md w-full p-6 shadow-2xl border max-h-[92vh] overflow-y-auto"
+            style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+          >
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-lg font-extrabold">Registrar Movimiento</h3>
+              <button
+                onClick={() => setShowTxModal(false)}
+                className="p-1.5 rounded-xl"
+                style={{ backgroundColor: theme.bgCard }}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveTransaction} className="space-y-4">
+              <div className="grid grid-cols-2 gap-2 p-1 rounded-2xl" style={{ backgroundColor: theme.bgCard }}>
+                <button
+                  type="button"
+                  onClick={() => setTxForm({ ...txForm, kind: 'expense' })}
+                  className="py-2 rounded-xl text-xs font-extrabold"
+                  style={
+                    txForm.kind === 'expense'
+                      ? { backgroundColor: theme.accentAlert, color: '#fff' }
+                      : undefined
+                  }
+                >
+                  Gasto / Pago
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTxForm({ ...txForm, kind: 'income' })}
+                  className="py-2 rounded-xl text-xs font-extrabold"
+                  style={
+                    txForm.kind === 'income'
+                      ? { backgroundColor: theme.accentPrimary, color: '#fff' }
+                      : undefined
+                  }
+                >
+                  Ingreso
+                </button>
+              </div>
+
+              {txForm.kind === 'expense' && (
+                <div className="grid grid-cols-3 gap-2">
+                  {[
+                    { id: 'fijo', label: 'Fijo' },
+                    { id: 'variable', label: 'Diario' },
+                    { id: 'imprevisto', label: 'Imprevisto' }
+                  ].map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() =>
+                        setTxForm({ ...txForm, expenseType: t.id, category: CATEGORIES[t.id][0] })
+                      }
+                      className="py-2 rounded-xl text-xs font-bold border"
+                      style={
+                        txForm.expenseType === t.id
+                          ? { backgroundColor: theme.accentPrimary, color: '#fff' }
+                          : { backgroundColor: theme.bgCard, borderColor: theme.border }
+                      }
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Calculadora Bs/$ */}
+              <div
+                className="p-3.5 rounded-2xl border space-y-3"
+                style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="flex items-center gap-1.5 text-xs font-extrabold">
+                    <Calculator className="w-4 h-4" />
+                    Calculadora $ / Bs.
+                  </span>
+                  <div className="flex rounded-lg p-0.5 text-[11px] font-bold" style={{ backgroundColor: theme.bgMain }}>
+                    <button
+                      type="button"
+                      onClick={() => setTxForm({ ...txForm, inputCurrency: 'USD' })}
+                      className="px-2 py-0.5 rounded"
+                      style={
+                        txForm.inputCurrency === 'USD'
+                          ? { backgroundColor: theme.accentPrimary, color: '#fff' }
+                          : undefined
+                      }
+                    >
+                      En $
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTxForm({ ...txForm, inputCurrency: 'BS' })}
+                      className="px-2 py-0.5 rounded"
+                      style={
+                        txForm.inputCurrency === 'BS'
+                          ? { backgroundColor: theme.accentPrimary, color: '#fff' }
+                          : undefined
+                      }
+                    >
+                      En Bs.
+                    </button>
+                  </div>
+                </div>
+
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  value={txForm.rawAmount}
+                  onChange={(e) => setTxForm({ ...txForm, rawAmount: e.target.value })}
+                  placeholder={txForm.inputCurrency === 'USD' ? 'Ej. 25.50' : 'Ej. 1350,00'}
+                  className="w-full px-3.5 py-2.5 rounded-xl text-base font-extrabold border"
+                  style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+                  autoFocus
+                />
+
+                <div className="grid grid-cols-4 gap-1.5 text-[11px] font-bold">
+                  {[
+                    { id: 'bcvUsd', label: `BCV $ (${rates.bcvUsd})` },
+                    { id: 'bcvEur', label: `BCV € (${rates.bcvEur})` },
+                    { id: 'usdt', label: `USDT (${rates.usdt})` },
+                    { id: 'custom', label: 'Otra' }
+                  ].map((r) => (
+                    <button
+                      key={r.id}
+                      type="button"
+                      onClick={() => setTxForm({ ...txForm, rateChoice: r.id })}
+                      className="py-1.5 px-1 rounded-lg border truncate"
+                      style={
+                        txForm.rateChoice === r.id
+                          ? { backgroundColor: theme.accentPrimary, color: '#fff' }
+                          : { backgroundColor: theme.bgMain, borderColor: theme.border }
+                      }
+                    >
+                      {r.label}
+                    </button>
+                  ))}
+                </div>
+
+                {txForm.rateChoice === 'custom' && (
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={txForm.customRateRaw}
+                    onChange={(e) => setTxForm({ ...txForm, customRateRaw: e.target.value })}
+                    placeholder="Tasa del comercio"
+                    className="w-full px-3 py-2 rounded-xl text-xs font-bold border"
+                    style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+                  />
+                )}
+
+                <div className="flex items-center justify-between text-xs font-extrabold">
+                  <span>Equivalente:</span>
+                  <span>
+                    {formatUSD(txCalculated.usd)} • {formatBs(txCalculated.bs)}
+                  </span>
+                </div>
+              </div>
+
+              <input
+                type="text"
+                required
+                value={txForm.description}
+                onChange={(e) => setTxForm({ ...txForm, description: e.target.value })}
+                placeholder="Concepto / Descripción"
+                className="w-full px-3.5 py-2.5 rounded-xl text-sm border"
+                style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+              />
+
+              <div className="grid grid-cols-2 gap-3">
+                <select
+                  value={txForm.bankName}
+                  onChange={(e) => setTxForm({ ...txForm, bankName: e.target.value })}
+                  className="w-full px-3 py-2.5 rounded-xl text-xs font-bold border"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                >
+                  {MOVEMENT_BANK_OPTIONS.map((b) => (
+                    <option key={b} value={b}>
+                      {b}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="date"
+                  value={txForm.date}
+                  onChange={(e) => setTxForm({ ...txForm, date: e.target.value })}
+                  className="w-full px-3 py-2.5 rounded-xl text-xs font-bold border"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                />
+              </div>
+
+              <button
+                type="submit"
+                className="w-full py-3 rounded-2xl text-white text-sm font-extrabold"
+                style={{ backgroundColor: theme.accentPrimary }}
+              >
+                Guardar Movimiento
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL EDITAR TASAS */}
+      {showRatesModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            className="rounded-3xl max-w-sm w-full p-6 shadow-2xl border space-y-4"
+            style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-extrabold">Tasas del Día (Bs.)</h3>
+              <button
+                onClick={() => setShowRatesModal(false)}
+                className="p-1.5 rounded-xl"
+                style={{ backgroundColor: theme.bgCard }}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-bold mb-1">Dólar BCV (Bs.)</label>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  value={rates.bcvUsd}
+                  onChange={(e) =>
+                    setRates({ ...rates, bcvUsd: parseAmountInput(e.target.value) })
+                  }
+                  className="w-full px-3.5 py-2.5 rounded-xl text-sm font-extrabold border"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold mb-1">Euro BCV (Bs.)</label>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  value={rates.bcvEur}
+                  onChange={(e) =>
+                    setRates({ ...rates, bcvEur: parseAmountInput(e.target.value) })
+                  }
+                  className="w-full px-3.5 py-2.5 rounded-xl text-sm font-extrabold border"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold mb-1">USDT (Bs.)</label>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  value={rates.usdt}
+                  onChange={(e) =>
+                    setRates({ ...rates, usdt: parseAmountInput(e.target.value) })
+                  }
+                  className="w-full px-3.5 py-2.5 rounded-xl text-sm font-extrabold border"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                />
+              </div>
+            </div>
+
+            <button
+              onClick={async () => {
+                await saveUserCloudData({ rates });
+                setShowRatesModal(false);
+                notify('Tasas actualizadas');
+              }}
+              className="w-full py-2.5 rounded-xl text-white text-xs font-extrabold"
+              style={{ backgroundColor: theme.accentPrimary }}
+            >
+              Guardar Tasas
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL CASHEA */}
+      {showCasheaModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            className="rounded-3xl max-w-md w-full p-6 shadow-2xl border"
+            style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+          >
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-lg font-extrabold">Nueva Compra Cashea</h3>
+              <button
+                onClick={() => setShowCasheaModal(false)}
+                className="p-1.5 rounded-xl"
+                style={{ backgroundColor: theme.bgCard }}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleCreateCasheaPlan} className="space-y-4">
+              <input
+                type="text"
+                required
+                value={casheaForm.storeName}
+                onChange={(e) => setCasheaForm({ ...casheaForm, storeName: e.target.value })}
+                placeholder="Tienda / Comercio"
+                className="w-full px-3.5 py-2.5 rounded-xl text-sm border"
+                style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+              />
+              <div className="grid grid-cols-2 gap-3">
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  required
+                  value={casheaForm.totalRaw}
+                  onChange={(e) => setCasheaForm({ ...casheaForm, totalRaw: e.target.value })}
+                  placeholder="Total ($)"
+                  className="w-full px-3.5 py-2.5 rounded-xl text-sm font-bold border"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                />
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  required
+                  value={casheaForm.initialRaw}
+                  onChange={(e) => setCasheaForm({ ...casheaForm, initialRaw: e.target.value })}
+                  placeholder="Inicial ($)"
+                  className="w-full px-3.5 py-2.5 rounded-xl text-sm font-bold border"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <select
+                  value={casheaForm.installmentsCount}
+                  onChange={(e) =>
+                    setCasheaForm({ ...casheaForm, installmentsCount: Number(e.target.value) })
+                  }
+                  className="w-full px-3 py-2.5 rounded-xl text-xs font-bold border"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                >
+                  <option value={3}>3 Cuotas</option>
+                  <option value={6}>6 Cuotas</option>
+                </select>
+                <input
+                  type="date"
+                  value={casheaForm.firstDueDate}
+                  onChange={(e) => setCasheaForm({ ...casheaForm, firstDueDate: e.target.value })}
+                  className="w-full px-3 py-2.5 rounded-xl text-xs font-bold border"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                />
+              </div>
+              <button
+                type="submit"
+                className="w-full py-3 rounded-2xl text-white text-sm font-extrabold"
+                style={{ backgroundColor: theme.accentPrimary }}
+              >
+                Generar Cuotas
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL PROGRAMAR PAGO */}
+      {showPayModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            className="rounded-3xl max-w-md w-full p-6 shadow-2xl border"
+            style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+          >
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-lg font-extrabold">Programar Pago</h3>
+              <button
+                onClick={() => setShowPayModal(false)}
+                className="p-1.5 rounded-xl"
+                style={{ backgroundColor: theme.bgCard }}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleCreateScheduledPayment} className="space-y-4">
+              <input
+                type="text"
+                required
+                value={payForm.title}
+                onChange={(e) => setPayForm({ ...payForm, title: e.target.value })}
+                placeholder="Concepto del pago"
+                className="w-full px-3.5 py-2.5 rounded-xl text-sm border"
+                style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+              />
+              <div className="grid grid-cols-2 gap-3">
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  required
+                  value={payForm.rawAmount}
+                  onChange={(e) => setPayForm({ ...payForm, rawAmount: e.target.value })}
+                  placeholder="Monto ($)"
+                  className="w-full px-3.5 py-2.5 rounded-xl text-sm font-bold border"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                />
+                <input
+                  type="date"
+                  required
+                  value={payForm.dueDate}
+                  onChange={(e) => setPayForm({ ...payForm, dueDate: e.target.value })}
+                  className="w-full px-3 py-2.5 rounded-xl text-xs font-bold border"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                />
+              </div>
+              <button
+                type="submit"
+                className="w-full py-3 rounded-2xl text-white text-sm font-extrabold"
+                style={{ backgroundColor: theme.accentPrimary }}
+              >
+                Guardar Recordatorio
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL NUEVO PAGO COMPARTIDO */}
+      {showSharedModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            className="rounded-3xl max-w-md w-full p-6 shadow-2xl border"
+            style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+          >
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-lg font-extrabold">Nuevo Pago Compartido (50/50)</h3>
+              <button
+                onClick={() => setShowSharedModal(false)}
+                className="p-1.5 rounded-xl"
+                style={{ backgroundColor: theme.bgCard }}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleAddSharedBill} className="space-y-4">
+              <input
+                type="text"
+                required
+                value={sharedForm.title}
+                onChange={(e) => setSharedForm({ ...sharedForm, title: e.target.value })}
+                placeholder="Ej. Alquiler / Mercado / Internet"
+                className="w-full px-3.5 py-2.5 rounded-xl text-sm border"
+                style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+              />
+              <div className="grid grid-cols-2 gap-3">
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  required
+                  value={sharedForm.rawTotalUSD}
+                  onChange={(e) => setSharedForm({ ...sharedForm, rawTotalUSD: e.target.value })}
+                  placeholder="Monto Total ($)"
+                  className="w-full px-3.5 py-2.5 rounded-xl text-sm font-bold border"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                />
+                <input
+                  type="date"
+                  required
+                  value={sharedForm.dueDate}
+                  onChange={(e) => setSharedForm({ ...sharedForm, dueDate: e.target.value })}
+                  className="w-full px-3 py-2.5 rounded-xl text-xs font-bold border"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                />
+              </div>
+              <button
+                type="submit"
+                className="w-full py-3 rounded-2xl text-white text-sm font-extrabold"
+                style={{ backgroundColor: theme.accentAlert }}
+              >
+                Compartir con {userProfile.linkedPartnerName}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL VINCULAR PAREJA */}
+      {showPartnerLinkModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            className="rounded-3xl max-w-md w-full p-6 shadow-2xl border space-y-4"
+            style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-lg font-extrabold">Vincular Pareja</h3>
+              <button
+                onClick={() => setShowPartnerLinkModal(false)}
+                className="p-1.5 rounded-xl"
+                style={{ backgroundColor: theme.bgCard }}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3.5 rounded-2xl space-y-1" style={{ backgroundColor: theme.bgCard }}>
+              <p className="text-[11px]" style={{ color: theme.mutedText }}>
+                Tu Código Único (envíaselo a tu pareja):
+              </p>
+              <div className="flex items-center justify-between">
+                <span className="font-mono text-lg font-black">{userProfile.partnerCode}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(userProfile.partnerCode);
+                    notify('Código copiado');
+                  }}
+                  className="flex items-center gap-1 text-xs font-bold px-2.5 py-1 rounded-lg"
+                  style={{ backgroundColor: theme.bgMain }}
+                >
+                  <Copy className="w-3.5 h-3.5" /> Copiar
+                </button>
+              </div>
+            </div>
+
+            {userProfile.linkedPartnerUid ? (
+              <p className="text-xs font-bold" style={{ color: theme.accentPrimary }}>
+                ✓ Ya estás vinculado mutuamente con {userProfile.linkedPartnerName}.
+              </p>
+            ) : (
+              <form onSubmit={handleLinkPartnerByCode} className="space-y-3">
+                <input
+                  type="text"
+                  required
+                  value={partnerCodeInput}
+                  onChange={(e) => setPartnerCodeInput(e.target.value.toUpperCase())}
+                  placeholder="Código de tu pareja (ej. MAR-412)"
+                  className="w-full px-3.5 py-2.5 rounded-xl font-mono text-sm font-bold uppercase border"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                />
+                <button
+                  type="submit"
+                  className="w-full py-3 rounded-2xl text-white text-xs font-extrabold"
+                  style={{ backgroundColor: theme.accentPrimary }}
+                >
+                  Vincular Ahora
+                </button>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* MODAL NOTIFICACIONES */}
+      {showNotifDrawer && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            className="rounded-3xl max-w-md w-full p-6 shadow-2xl border space-y-4"
+            style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-extrabold">Próximos Vencimientos</h3>
+              <button
+                onClick={() => setShowNotifDrawer(false)}
+                className="p-1.5 rounded-xl"
+                style={{ backgroundColor: theme.bgCard }}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="space-y-2 max-h-72 overflow-y-auto">
+              {upcomingNotifications.map((n) => (
+                <div
+                  key={n.id}
+                  className="p-3 rounded-2xl border text-xs flex items-center justify-between"
+                  style={{ backgroundColor: theme.bgCard, borderColor: theme.border }}
+                >
+                  <div>
+                    <p className="font-bold">{n.title}</p>
+                    <p style={{ color: theme.mutedText }}>{n.label}</p>
+                  </div>
+                  <span className="font-extrabold">{formatUSD(n.amountUSD)}</span>
+                </div>
+              ))}
+              {upcomingNotifications.length === 0 && (
+                <p className="text-xs text-center py-6" style={{ color: theme.mutedText }}>
+                  No tienes pagos próximos a vencer.
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL INSTALACIÓN EN TELÉFONO */}
+      {showInstallModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            className="rounded-3xl max-w-md w-full p-6 shadow-2xl border space-y-3"
+            style={{ backgroundColor: theme.bgMain, borderColor: theme.border }}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-extrabold">Instalar Liquidao en tu Teléfono</h3>
+              <button
+                onClick={() => setShowInstallModal(false)}
+                className="p-1.5 rounded-xl"
+                style={{ backgroundColor: theme.bgCard }}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs">
+              <strong>Android (Chrome):</strong> Toca los 3 puntos (⋮) → <em>“Instalar aplicación”</em>.
+            </p>
+            <p className="text-xs">
+              <strong>iPhone (Safari):</strong> Toca <em>Compartir</em> → <em>“Añadir a pantalla de inicio”</em>.
+            </p>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
