@@ -760,6 +760,30 @@ export default function App() {
     }
   }, [userProfile?.payroll?.bankName]);
 
+  // Leer parámetros enviados desde Atajos de iOS (ej. ?monto=1250&moneda=BS&desc=Banesco&tipo=expense)
+  useEffect(() => {
+    if (!userProfile) return;
+    const params = new URLSearchParams(window.location.search);
+    const montoParam = params.get('monto');
+    if (montoParam) {
+      const monedaParam = (params.get('moneda') || 'BS').toUpperCase();
+      const descParam = params.get('desc') || 'Pago Móvil / Banco';
+      const tipoParam = params.get('tipo') === 'income' ? 'income' : 'expense';
+      setTxForm((prev) => ({
+        ...prev,
+        kind: tipoParam,
+        expenseType: 'variable',
+        category: tipoParam === 'income' ? 'Abono de Nómina' : 'Supermercado / Mercado',
+        inputCurrency: monedaParam === 'USD' ? 'USD' : 'BS',
+        rawAmount: montoParam,
+        description: descParam
+      }));
+      setShowTxModal(true);
+      // Limpiar la URL para que no vuelva a abrirse al recargar
+      window.history.replaceState({}, document.title, window.location.pathname);
+    }
+  }, [userProfile?.uid]);
+
   const activeCalcRate = useMemo(() => {
     if (txForm.rateChoice === 'custom') {
       const c = parseAmountInput(txForm.customRateRaw);
